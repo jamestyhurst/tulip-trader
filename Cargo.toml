@@ -1,0 +1,13 @@
+[package]
+name = "tulip-trader"
+version = "0.1.0"
+edition = "2024"
+description = "Open-source multi-asset terminal tracker with macro overlays, ETF look-through, and a Cash App filter"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/jamestyhurst/tulip-trader"
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+serde_json = "1.0.158"
+ureq = "3.6.1"
