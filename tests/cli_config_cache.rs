@@ -202,7 +202,7 @@ fn cache_stats_reports_seeded_rows_without_creating_missing_db() {
     assert_eq!(row("quotes"), "2");
     assert_eq!(row("price_history"), "2");
     assert_eq!(row("macro_series"), "0");
-    assert!(stats.contains("schema version 1"));
+    assert!(stats.contains("schema version 2"));
 
     let disabled = stdout(&sb.run(&["--cache-stats", "--no-cache"]));
     assert!(disabled.contains("Cache disabled"));
@@ -254,4 +254,54 @@ fn invalid_config_is_reported() {
     let out = sb.run(&["--list"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid config"));
+}
+
+#[test]
+fn holdings_command_prints_cached_nport_rows_and_top_cap() {
+    let sb = Sandbox::new();
+    let mut cache = Cache::open(&sb.cache()).unwrap();
+    let filing = tulip_trader::cache::CachedFiling {
+        filing_date: Some(Date::new(2026, 11, 25)),
+        series_id: Some("S000006410".into()),
+        report_date: Some(Date::new(2026, 9, 30)),
+        ..Default::default()
+    };
+    cache
+        .store_lookthrough(
+            "XLE",
+            &filing,
+            &[
+                ("ExxonMobil Holdings Corp".into(), 24.0765, None),
+                ("Chevron Corp".into(), 18.0866, None),
+                ("ConocoPhillips".into(), 6.7397, None),
+            ],
+        )
+        .unwrap();
+    drop(cache);
+    let out = sb.run(&["--holdings", "xle", "--offline"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("XLE  SEC EDGAR N-PORT holdings  [CACHE]"),
+        "{text}"
+    );
+    assert!(text.contains("Filing date: 2026-11-25"), "{text}");
+    assert!(text.contains("Holdings: 3"), "{text}");
+    assert!(text.contains("ExxonMobil Holdings Corp"), "{text}");
+
+    let out = sb.run(&[
+        "--holdings",
+        "XLE",
+        "--offline",
+        "--top",
+        "1",
+        "--cache-stats",
+    ]);
+    let text = stdout(&out);
+    assert!(text.contains("showing top 1"), "{text}");
+    assert!(!text.contains("Chevron Corp"), "{text}");
+    assert!(text.contains("etf_holdings"), "{text}");
+
+    let out = sb.run(&["--holdings", "TLT", "--offline"]);
+    assert!(!out.status.success());
 }

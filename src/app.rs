@@ -4,7 +4,8 @@ use crate::filters::filter_assets;
 use std::collections::BTreeMap;
 
 use crate::cache::{CPI_INDEX_SERIES, Cache, provider_from_name};
-use crate::models::{Asset, CashAppFilterMode, Category, Date, MacroPoint, PricePoint};
+use crate::models::{Asset, AssetType, CashAppFilterMode, Category, Date, MacroPoint, PricePoint};
+use crate::providers::edgar::{HoldingsEvent, NportHolding};
 use crate::providers::fred::index_to_yoy;
 use crate::providers::{ProviderKind, ProviderUpdate};
 use crate::sample_data::assets;
@@ -80,6 +81,37 @@ impl Default for StreamStatus {
     }
 }
 
+/// Where an ETF's look-through holdings come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldingsSource {
+    /// Freshly downloaded from SEC EDGAR this session.
+    Live,
+    /// Restored from the local SQLite cache.
+    Cached,
+}
+
+impl HoldingsSource {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Live => "LIVE",
+            Self::Cached => "CACHE",
+        }
+    }
+}
+
+/// Real SEC N-PORT holdings for one ETF.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EtfHoldings {
+    pub filing_date: Date,
+    pub report_date: Option<Date>,
+    pub series_id: Option<String>,
+    pub holdings: Vec<NportHolding>,
+    pub source: HoldingsSource,
+}
+
+/// Rows scrolled per [ or ] press.
+pub const HOLDINGS_SCROLL_STEP: usize = 5;
+
 /// Keys the app understands, independent of any terminal backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -126,6 +158,18 @@ pub struct App {
     pub cache_warning: Option<String>,
     /// Whether a cache is attached.
     cache_enabled: bool,
+    /// Real SEC N-PORT holdings per ETF ticker.
+    etf_holdings: BTreeMap<String, EtfHoldings>,
+    /// Why an ETF has no real holdings (for example not an N-PORT filer).
+    holdings_errors: BTreeMap<String, String>,
+    /// First visible holding row in the look-through panel.
+    holdings_scroll: usize,
+    /// Selected ticker the scroll offset belongs to (reset on change).
+    holdings_scroll_ticker: Option<String>,
+    /// ETF tickers whose holdings are being fetched in the background.
+    holdings_pending: Vec<String>,
+    /// Set by r; the main loop asks the holdings worker to refetch.
+    holdings_refresh_requested: bool,
 }
 
 impl Default for App {
@@ -156,6 +200,12 @@ impl App {
             cpi_cached: false,
             cache_warning: None,
             cache_enabled: false,
+            etf_holdings: BTreeMap::new(),
+            holdings_errors: BTreeMap::new(),
+            holdings_scroll: 0,
+            holdings_scroll_ticker: Some("XLE".to_string()),
+            holdings_pending: Vec::new(),
+            holdings_refresh_requested: false,
         }
     }
 
@@ -220,6 +270,10 @@ impl App {
 
     fn remember_selection(&mut self) {
         self.selected_ticker = self.selected_asset().map(|a| a.ticker.to_string());
+        if self.holdings_scroll_ticker != self.selected_ticker {
+            self.holdings_scroll = 0;
+            self.holdings_scroll_ticker = self.selected_ticker.clone();
+        }
     }
 
     /// Keep the previously selected ticker if it is still visible, else first row.
@@ -589,6 +643,165 @@ impl App {
         self.cursor = other.cursor;
     }
 
+    /// ETF tickers in the watchlist (candidates for N-PORT look-through).
+    pub fn etf_tickers(&self) -> Vec<String> {
+        self.assets
+            .iter()
+            .filter(|a| a.kind == AssetType::Etf || !a.holdings.is_empty())
+            .map(|a| a.ticker.to_string())
+            .collect()
+    }
+
+    /// Real holdings for an ETF, if loaded.
+    pub fn etf_holdings(&self, ticker: &str) -> Option<&EtfHoldings> {
+        self.etf_holdings.get(ticker)
+    }
+
+    /// Why real holdings are unavailable for an ETF, if known.
+    pub fn holdings_error(&self, ticker: &str) -> Option<&str> {
+        self.holdings_errors.get(ticker).map(String::as_str)
+    }
+
+    pub fn holdings_pending(&self, ticker: &str) -> bool {
+        self.holdings_pending.iter().any(|t| t == ticker)
+    }
+
+    pub fn mark_holdings_pending(&mut self, tickers: &[String]) {
+        for t in tickers {
+            if !self.holdings_pending.contains(t) {
+                self.holdings_pending.push(t.clone());
+            }
+        }
+    }
+
+    /// ETF tickers without cached or live holdings (to fetch on startup).
+    pub fn etfs_missing_holdings(&self) -> Vec<String> {
+        self.etf_tickers()
+            .into_iter()
+            .filter(|t| !self.etf_holdings.contains_key(t))
+            .collect()
+    }
+
+    pub fn take_holdings_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.holdings_refresh_requested)
+    }
+
+    /// Current look-through scroll offset.
+    pub fn holdings_scroll(&self) -> usize {
+        self.holdings_scroll
+    }
+
+    fn selected_holdings_len(&self) -> usize {
+        self.selected_asset()
+            .and_then(|a| self.etf_holdings.get(a.ticker))
+            .map_or(0, |h| h.holdings.len())
+    }
+
+    /// Scroll the look-through panel down (] ).
+    pub fn scroll_holdings_down(&mut self, rows: usize) {
+        let len = self.selected_holdings_len();
+        self.holdings_scroll = (self.holdings_scroll + rows).min(len.saturating_sub(1));
+    }
+
+    /// Scroll the look-through panel up ([ ).
+    pub fn scroll_holdings_up(&mut self, rows: usize) {
+        self.holdings_scroll = self.holdings_scroll.saturating_sub(rows);
+    }
+
+    /// Merge one background holdings result.
+    pub fn apply_holdings_event(&mut self, event: HoldingsEvent) {
+        match event {
+            HoldingsEvent::Loaded(l) => {
+                self.holdings_pending.retain(|t| *t != l.ticker);
+                self.holdings_errors.remove(&l.ticker);
+                self.etf_holdings.insert(
+                    l.ticker.clone(),
+                    EtfHoldings {
+                        filing_date: l.filing_date,
+                        report_date: l.report_date,
+                        series_id: Some(l.series_id.clone()),
+                        holdings: l.holdings.clone(),
+                        source: HoldingsSource::Live,
+                    },
+                );
+            }
+            HoldingsEvent::Failed { ticker, error } => {
+                self.holdings_pending.retain(|t| *t != ticker);
+                self.holdings_errors.insert(ticker, error);
+            }
+            HoldingsEvent::MapFailed(error) => {
+                for t in std::mem::take(&mut self.holdings_pending) {
+                    self.holdings_errors
+                        .insert(t, format!("SEC fund list unavailable: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Persist a freshly downloaded look-through (non-fatal on failure).
+    pub fn persist_lookthrough(
+        &mut self,
+        cache: &mut Cache,
+        l: &crate::providers::edgar::EtfLookthrough,
+    ) {
+        self.cache_enabled = true;
+        let filing = crate::cache::CachedFiling {
+            filing_date: Some(l.filing_date),
+            series_id: Some(l.series_id.clone()),
+            series_name: l.series_name.clone(),
+            accession: Some(l.accession.clone()),
+            report_date: l.report_date,
+        };
+        let rows: Vec<(String, f64, Option<f64>)> = l
+            .holdings
+            .iter()
+            .map(|h| (h.name.clone(), h.weight_pct, h.value_usd))
+            .collect();
+        if let Err(e) = cache.store_lookthrough(&l.ticker, &filing, &rows) {
+            self.cache_warning = Some(format!("cache write failed: {e}"));
+        }
+    }
+
+    /// Restore cached N-PORT holdings for watchlist ETFs. Returns ETFs hydrated.
+    pub fn hydrate_holdings_from_cache(&mut self, cache: &Cache) -> usize {
+        self.cache_enabled = true;
+        let mut n = 0;
+        for ticker in self.etf_tickers() {
+            if self.etf_holdings.contains_key(&ticker) {
+                continue;
+            }
+            match cache.latest_lookthrough(&ticker) {
+                Ok(Some(c)) if !c.holdings.is_empty() => {
+                    let Some(filing_date) = c.filing.filing_date else {
+                        continue;
+                    };
+                    self.etf_holdings.insert(
+                        ticker,
+                        EtfHoldings {
+                            filing_date,
+                            report_date: c.filing.report_date,
+                            series_id: c.filing.series_id,
+                            holdings: c
+                                .holdings
+                                .into_iter()
+                                .map(|h| NportHolding {
+                                    name: h.holding_name,
+                                    weight_pct: h.weight_pct,
+                                    value_usd: None,
+                                })
+                                .collect(),
+                            source: HoldingsSource::Cached,
+                        },
+                    );
+                    n += 1;
+                }
+                Ok(_) => {}
+                Err(e) => self.cache_warning = Some(e.to_string()),
+            }
+        }
+        n
+    }
+
     /// Handle one key press.
     pub fn handle_key(&mut self, key: Key) {
         if self.searching {
@@ -604,8 +817,11 @@ impl App {
                 if !self.stream.offline {
                     self.refresh_requested = true;
                     self.stream.refreshing = true;
+                    self.holdings_refresh_requested = true;
                 }
             }
+            Key::Char(']') => self.scroll_holdings_down(HOLDINGS_SCROLL_STEP),
+            Key::Char('[') => self.scroll_holdings_up(HOLDINGS_SCROLL_STEP),
             Key::Char('/') => self.searching = true,
             Key::Char('j') | Key::Down => self.select_next(),
             Key::Char('k') | Key::Up => self.select_prev(),
@@ -1015,5 +1231,93 @@ category = "Tech"
         assert_eq!(app.visible().len(), 1);
         app.cycle_category();
         assert_eq!(app.category, None);
+    }
+
+    fn press_keys(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            app.handle_key(Key::Char(c));
+        }
+    }
+
+    fn loaded(ticker: &str, n: usize) -> crate::providers::edgar::HoldingsEvent {
+        use crate::providers::edgar::{EtfLookthrough, HoldingsEvent, NportHolding};
+        HoldingsEvent::Loaded(Box::new(EtfLookthrough {
+            ticker: ticker.into(),
+            series_id: "S000006410".into(),
+            series_name: None,
+            accession: "0001410368-26-123542".into(),
+            filing_date: Date::new(2026, 11, 25),
+            report_date: Some(Date::new(2026, 9, 30)),
+            holdings: (0..n)
+                .map(|i| NportHolding {
+                    name: format!("Holding {i}"),
+                    weight_pct: 100.0 - i as f64,
+                    value_usd: None,
+                })
+                .collect(),
+        }))
+    }
+
+    #[test]
+    fn brackets_scroll_holdings_and_selection_change_resets_scroll() {
+        let mut app = App::new();
+        app.apply_holdings_event(loaded("XLE", 24));
+        app.apply_holdings_event(loaded("EWZ", 12));
+        assert_eq!(app.selected_asset().unwrap().ticker, "XLE");
+        let h = app.etf_holdings("XLE").unwrap();
+        assert_eq!(h.holdings.len(), 24);
+        assert_eq!(h.source, HoldingsSource::Live);
+        assert_eq!(h.filing_date, Date::new(2026, 11, 25));
+        assert_eq!(app.holdings_scroll(), 0);
+        press_keys(&mut app, "]");
+        assert_eq!(app.holdings_scroll(), HOLDINGS_SCROLL_STEP);
+        press_keys(&mut app, "]]");
+        assert_eq!(app.holdings_scroll(), 3 * HOLDINGS_SCROLL_STEP);
+        // Cannot scroll past the last holding.
+        press_keys(&mut app, "]]]");
+        assert_eq!(app.holdings_scroll(), 23);
+        press_keys(&mut app, "[");
+        assert_eq!(app.holdings_scroll(), 23 - HOLDINGS_SCROLL_STEP);
+        press_keys(&mut app, "[[[[[[[");
+        assert_eq!(app.holdings_scroll(), 0);
+        press_keys(&mut app, "]]");
+        assert_eq!(app.holdings_scroll(), 10);
+        // Moving to another asset resets the offset.
+        press_keys(&mut app, "j");
+        assert_ne!(app.selected_asset().unwrap().ticker, "XLE");
+        assert_eq!(app.holdings_scroll(), 0);
+    }
+
+    #[test]
+    fn cached_holdings_hydrate_and_missing_etfs_are_listed() {
+        let dir = crate::config::tests::temp_dir("hydrate-holdings");
+        let mut cache = Cache::open(&dir.join("cache.db")).unwrap();
+        let filing = crate::cache::CachedFiling {
+            filing_date: Some(Date::new(2026, 11, 25)),
+            series_id: Some("S000006410".into()),
+            report_date: Some(Date::new(2026, 9, 30)),
+            ..Default::default()
+        };
+        cache
+            .store_lookthrough(
+                "XLE",
+                &filing,
+                &[
+                    ("ExxonMobil".into(), 24.08, None),
+                    ("Chevron".into(), 18.09, None),
+                ],
+            )
+            .unwrap();
+        let mut app = App::new();
+        assert_eq!(app.hydrate_holdings_from_cache(&cache), 1);
+        let h = app.etf_holdings("XLE").unwrap();
+        assert_eq!(h.source, HoldingsSource::Cached);
+        assert_eq!(h.source.badge(), "CACHE");
+        assert_eq!(h.holdings.len(), 2);
+        let missing = app.etfs_missing_holdings();
+        assert!(!missing.contains(&"XLE".to_string()));
+        assert!(missing.contains(&"TLT".to_string()));
+        assert!(!missing.contains(&"XOM".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

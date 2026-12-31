@@ -16,7 +16,7 @@ use crate::models::Date;
 use crate::providers::{ProviderKind, ProviderUpdate, parse_iso_date};
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS quotes (
@@ -51,6 +51,38 @@ CREATE TABLE IF NOT EXISTS etf_holdings (
 );
 ";
 
+/// Schema v2: ETF holdings keep every N-PORT row (duplicate names allowed) in
+/// filing order, plus per-filing metadata (series, accession, report date).
+const SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS etf_holdings_v2 (
+    etf_ticker TEXT NOT NULL,
+    filing_date TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    holding_name TEXT NOT NULL,
+    weight_pct REAL NOT NULL,
+    value_usd REAL,
+    PRIMARY KEY (etf_ticker, filing_date, position)
+);
+INSERT INTO etf_holdings_v2 (etf_ticker, filing_date, position, holding_name, weight_pct)
+    SELECT etf_ticker, filing_date,
+           ROW_NUMBER() OVER (PARTITION BY etf_ticker, filing_date ORDER BY weight_pct DESC, holding_name) - 1,
+           holding_name, weight_pct
+    FROM etf_holdings;
+DROP TABLE etf_holdings;
+ALTER TABLE etf_holdings_v2 RENAME TO etf_holdings;
+CREATE TABLE IF NOT EXISTS etf_filings (
+    etf_ticker TEXT NOT NULL,
+    filing_date TEXT NOT NULL,
+    series_id TEXT,
+    series_name TEXT,
+    accession TEXT,
+    report_date TEXT,
+    source TEXT NOT NULL DEFAULT 'sec-edgar',
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (etf_ticker, filing_date)
+);
+";
+
 /// Series id used for cached monthly CPI index levels (CPIAUCSL).
 pub const CPI_INDEX_SERIES: &str = "CPIAUCSL";
 
@@ -74,6 +106,24 @@ pub struct CachedQuote {
 pub struct CachedHolding {
     pub holding_name: String,
     pub weight_pct: f64,
+}
+
+/// Metadata for one cached ETF N-PORT filing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CachedFiling {
+    pub filing_date: Option<Date>,
+    pub series_id: Option<String>,
+    pub series_name: Option<String>,
+    pub accession: Option<String>,
+    pub report_date: Option<Date>,
+}
+
+/// The latest cached holdings snapshot for one ETF.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedLookthrough {
+    pub filing: CachedFiling,
+    /// Every holding, largest weight first.
+    pub holdings: Vec<CachedHolding>,
 }
 
 /// Row counts and file info for `--cache-stats`.
@@ -214,6 +264,12 @@ impl Cache {
             let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V1)?;
             tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(SCHEMA_V2)?;
+            tx.pragma_update(None, "user_version", 2)?;
             tx.commit()?;
         }
         Ok(())
@@ -361,7 +417,8 @@ impl Cache {
         Ok(out)
     }
 
-    /// Insert or replace ETF holdings for one filing.
+    /// Insert or replace ETF holdings for one filing, keeping every row in
+    /// the given order (duplicate holding names are allowed).
     pub fn upsert_holdings(
         &mut self,
         etf_ticker: &str,
@@ -370,22 +427,147 @@ impl Cache {
     ) -> Result<usize, CacheError> {
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO etf_holdings (etf_ticker, filing_date, holding_name, weight_pct)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(etf_ticker, filing_date, holding_name) DO UPDATE SET weight_pct = excluded.weight_pct",
+            // Merge semantics: update an existing row with the same name,
+            // otherwise append (keeps other holdings of the filing).
+            let mut next: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM etf_holdings
+                 WHERE etf_ticker = ?1 AND filing_date = ?2",
+                params![etf_ticker, filing_date.iso()],
+                |row| row.get(0),
             )?;
             for h in holdings {
-                stmt.execute(params![
-                    etf_ticker,
-                    filing_date.iso(),
-                    h.holding_name,
-                    h.weight_pct
-                ])?;
+                let updated = tx.execute(
+                    "UPDATE etf_holdings SET weight_pct = ?4
+                     WHERE etf_ticker = ?1 AND filing_date = ?2 AND holding_name = ?3",
+                    params![etf_ticker, filing_date.iso(), h.holding_name, h.weight_pct],
+                )?;
+                if updated == 0 {
+                    tx.execute(
+                        "INSERT INTO etf_holdings (etf_ticker, filing_date, position, holding_name, weight_pct)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            etf_ticker,
+                            filing_date.iso(),
+                            next,
+                            h.holding_name,
+                            h.weight_pct
+                        ],
+                    )?;
+                    next += 1;
+                }
             }
         }
         tx.commit()?;
         Ok(holdings.len())
+    }
+
+    /// Store a full SEC N-PORT look-through (metadata plus every holding).
+    pub fn store_lookthrough(
+        &mut self,
+        etf_ticker: &str,
+        filing: &CachedFiling,
+        holdings: &[(String, f64, Option<f64>)],
+    ) -> Result<usize, CacheError> {
+        let filing_date = filing.filing_date.unwrap_or(Date::new(1970, 1, 1));
+        let tx = self.conn.transaction()?;
+        {
+            tx.execute(
+                "DELETE FROM etf_holdings WHERE etf_ticker = ?1 AND filing_date = ?2",
+                params![etf_ticker, filing_date.iso()],
+            )?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO etf_holdings (etf_ticker, filing_date, position, holding_name, weight_pct, value_usd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (i, (name, weight, value)) in holdings.iter().enumerate() {
+                stmt.execute(params![
+                    etf_ticker,
+                    filing_date.iso(),
+                    i as i64,
+                    name,
+                    weight,
+                    value
+                ])?;
+            }
+            tx.execute(
+                "INSERT INTO etf_filings (etf_ticker, filing_date, series_id, series_name, accession, report_date, source, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'sec-edgar', ?7)
+                 ON CONFLICT(etf_ticker, filing_date) DO UPDATE SET
+                   series_id = excluded.series_id,
+                   series_name = excluded.series_name,
+                   accession = excluded.accession,
+                   report_date = excluded.report_date,
+                   fetched_at = excluded.fetched_at",
+                params![
+                    etf_ticker,
+                    filing_date.iso(),
+                    filing.series_id,
+                    filing.series_name,
+                    filing.accession,
+                    filing.report_date.map(Date::iso),
+                    now_utc_iso()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(holdings.len())
+    }
+
+    /// Latest cached holdings snapshot for an ETF (most recent filing date).
+    pub fn latest_lookthrough(
+        &self,
+        etf_ticker: &str,
+    ) -> Result<Option<CachedLookthrough>, CacheError> {
+        let latest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT MAX(filing_date) FROM etf_holdings WHERE etf_ticker = ?1",
+                params![etf_ticker],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(latest) = latest else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT holding_name, weight_pct FROM etf_holdings
+             WHERE etf_ticker = ?1 AND filing_date = ?2 ORDER BY weight_pct DESC, position",
+        )?;
+        let rows = stmt.query_map(params![etf_ticker, latest], |row| {
+            Ok(CachedHolding {
+                holding_name: row.get(0)?,
+                weight_pct: row.get(1)?,
+            })
+        })?;
+        let holdings = rows.collect::<Result<Vec<_>, _>>()?;
+        let meta = self
+            .conn
+            .query_row(
+                "SELECT series_id, series_name, accession, report_date FROM etf_filings
+                 WHERE etf_ticker = ?1 AND filing_date = ?2",
+                params![etf_ticker, latest],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (series_id, series_name, accession, report_date) = meta.unwrap_or_default();
+        Ok(Some(CachedLookthrough {
+            filing: CachedFiling {
+                filing_date: parse_iso_date(&latest),
+                series_id,
+                series_name,
+                accession,
+                report_date: report_date.as_deref().and_then(parse_iso_date),
+            },
+            holdings,
+        }))
     }
 
     /// Holdings for an ETF filing, largest weight first.
@@ -396,7 +578,7 @@ impl Cache {
     ) -> Result<Vec<CachedHolding>, CacheError> {
         let mut stmt = self.conn.prepare(
             "SELECT holding_name, weight_pct FROM etf_holdings
-             WHERE etf_ticker = ?1 AND filing_date = ?2 ORDER BY weight_pct DESC, holding_name",
+             WHERE etf_ticker = ?1 AND filing_date = ?2 ORDER BY weight_pct DESC, position",
         )?;
         let rows = stmt.query_map(params![etf_ticker, filing_date.iso()], |row| {
             Ok(CachedHolding {
@@ -659,5 +841,68 @@ mod tests {
         assert!(!stats.exists);
         assert!(!path.exists());
         assert!(stats.to_string().contains("not created yet"));
+    }
+
+    #[test]
+    fn lookthrough_keeps_duplicate_names_and_hydrates_latest_filing() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let old = CachedFiling {
+            filing_date: Some(Date::new(2026, 8, 28)),
+            series_id: Some("S000006410".into()),
+            ..Default::default()
+        };
+        cache
+            .store_lookthrough("XLE", &old, &[("Old Holding".into(), 100.0, None)])
+            .unwrap();
+        let new = CachedFiling {
+            filing_date: Some(Date::new(2026, 11, 25)),
+            series_id: Some("S000006410".into()),
+            series_name: Some("Energy".into()),
+            accession: Some("0001410368-26-123542".into()),
+            report_date: Some(Date::new(2026, 9, 30)),
+        };
+        let rows = vec![
+            ("ExxonMobil".to_string(), 24.08, Some(9.4e9)),
+            ("Chevron".to_string(), 18.09, Some(7.0e9)),
+            ("Money Market".to_string(), 0.02, None),
+            ("Money Market".to_string(), 0.14, None),
+        ];
+        assert_eq!(cache.store_lookthrough("XLE", &new, &rows).unwrap(), 4);
+        let l = cache.latest_lookthrough("XLE").unwrap().unwrap();
+        assert_eq!(l.filing.filing_date, Some(Date::new(2026, 11, 25)));
+        assert_eq!(l.filing.report_date, Some(Date::new(2026, 9, 30)));
+        assert_eq!(l.filing.accession.as_deref(), Some("0001410368-26-123542"));
+        assert_eq!(l.holdings.len(), 4);
+        assert_eq!(l.holdings[0].holding_name, "ExxonMobil");
+        assert_eq!(
+            l.holdings
+                .iter()
+                .filter(|h| h.holding_name == "Money Market")
+                .count(),
+            2
+        );
+        assert!(cache.latest_lookthrough("TLT").unwrap().is_none());
+    }
+
+    #[test]
+    fn schema_v1_cache_migrates_holdings_to_v2() {
+        let dir = crate::config::tests::temp_dir("migrate-v2");
+        let path = dir.join("cache.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(
+                "INSERT INTO etf_holdings VALUES ('XLE', '2026-09-30', 'Chevron', 16.0);
+                 INSERT INTO etf_holdings VALUES ('XLE', '2026-09-30', 'Exxon', 22.0);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(cache.schema_version().unwrap(), 2);
+        let l = cache.latest_lookthrough("XLE").unwrap().unwrap();
+        assert_eq!(l.holdings.len(), 2);
+        assert_eq!(l.holdings[0].holding_name, "Exxon");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

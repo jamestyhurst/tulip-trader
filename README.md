@@ -9,11 +9,11 @@ An open-source, multi-asset terminal tracker for stocks, ETFs, bonds, and commod
 - Multi-asset watchlist grouped and filtered by category, with text search.
 - High-precision Braille charts with 5–7 axis ticks, exact value summaries, and an interactive cursor for inspecting individual points.
 - Macro CPI overlay that rebases the selected asset and inflation to a common index.
-- ETF look-through panel showing example holdings.
+- ETF look-through panel showing full SEC EDGAR N-PORT holdings (keyless), with the filing date, a LIVE/CACHE/EX badge, and `[` / `]` scrolling through every holding. ETFs without cached or available N-PORT data keep the labeled example holdings.
 - Non-blocking background polling with backoff on errors: keyless U.S. Treasury yields plus pluggable Finnhub, Massive, and FRED providers.
 - Cash App filter backed by 130 manually verified securities in [`data/cash_app_verified.json`](data/cash_app_verified.json): 128 resolved tickers and 2 ambiguous fund names awaiting ticker confirmation.
 
-The default watchlist contains 13 assets and can be customized in `config.toml`. Live results are saved to a local SQLite cache. Live SEC N-PORT holdings and native packaging are tracked in [GitHub issues](https://github.com/jamestyhurst/tulip-trader/issues).
+The default watchlist contains 13 assets and can be customized in `config.toml`. Live results are saved to a local SQLite cache. Native packaging is tracked in [GitHub issues](https://github.com/jamestyhurst/tulip-trader/issues).
 
 ## Quickstart
 
@@ -26,6 +26,9 @@ cargo run -- --poll-secs 60       # Set polling interval (default 30 s, minimum 
 cargo run -- --live-check         # Fetch and print U.S. Treasury yields once
 cargo run -- --offline            # Disable all network calls
 cargo run -- --help               # Show all options
+cargo run -- --holdings XLE       # Full SEC N-PORT holdings (cached, else live)
+cargo run -- --holdings TLT --top 10
+cargo run -- --holdings XLE --refresh-holdings   # Refetch from SEC EDGAR
 ```
 
 | Key | Action |
@@ -36,7 +39,8 @@ cargo run -- --help               # Show all options
 | `g` | Change category |
 | `m` | Toggle macro CPI overlay |
 | `/` | Search |
-| `r` | Refresh now |
+| `[` / `]` | Scroll ETF holdings up / down |
+| `r` | Refresh now (also refetches the selected ETF's N-PORT holdings) |
 | `q` | Quit |
 
 ## Configuration and cache
@@ -65,6 +69,12 @@ U.S. Treasury data works without a key. For other data, bring your own API keys:
 | `FRED_API_KEY` | US CPI for the macro overlay |
 
 Export the variables in your shell before running; do not commit keys to the repository. Keys can also go in `[api_keys]` in `config.toml`, but environment variables take precedence.
+
+## SEC EDGAR N-PORT holdings
+
+ETF look-through uses the keyless SEC EDGAR endpoints: `company_tickers_mf.json` maps a ticker to its series, the series-filtered EDGAR filing feed lists that series' NPORT-P filings, and the filing's `primary_doc.xml` provides every holding. The `<seriesId>` in the filing is checked so multi-series trusts never attach another fund's holdings. Results are cached in SQLite and shown with a `CACHE` badge on the next start until refreshed.
+
+SEC asks automated clients to declare a User-Agent. The default is `TulipTrader/0.1 (https://github.com/jamestyhurst/tulip-trader)`; override it with the `TULIP_SEC_USER_AGENT` environment variable or `sec_user_agent` in `config.toml`. Grantor trusts and commodity pools such as GLD, IAU, SLV, USO, and DBC do not file N-PORT, so they have no SEC holdings to show.
 
 ## Development
 

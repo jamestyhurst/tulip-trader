@@ -4,6 +4,7 @@
 //! on the render thread. Each provider parses its own response format, so the
 //! parsers can be unit-tested with recorded or synthetic payloads.
 
+pub mod edgar;
 pub mod finnhub;
 pub mod fred;
 pub mod massive;
