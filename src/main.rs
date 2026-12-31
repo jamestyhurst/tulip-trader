@@ -11,12 +11,13 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use tulip_trader::app::{App, Key};
+use tulip_trader::cache::{self, Cache};
 use tulip_trader::capture::{self, Screen};
+use tulip_trader::config::{self, Config, EnvVars};
 use tulip_trader::filters::{filter_assets, parse_category};
 use tulip_trader::models::{CashAppFilterMode, Category};
 use tulip_trader::providers::treasury::TreasuryProvider;
 use tulip_trader::providers::{MarketDataProvider, ProviderKind, UreqClient};
-use tulip_trader::sample_data::assets;
 use tulip_trader::stream::{self, ProviderConfig, StreamHandle};
 use tulip_trader::ui::{self, money};
 
@@ -31,11 +32,29 @@ Usage: tulip-trader [OPTIONS]
 Options:
   --list                     Print a plain table instead of opening the TUI
   --cash-app [MODE]          buyable (default when flag is used) or likely
-  --category NAME            all, oil, latam, india, bonds, or a full name
+  --category NAME            all, oil, latam, india, bonds, a full name, or a custom category
   --search TEXT              Search ticker, name, type, or category
   --poll-secs N              Live polling interval in seconds (default 30, minimum 5)
-  --offline                  Disable all network calls (example data only)
+  --offline                  Disable all network calls (cached data is still shown)
   --live-check               Poll the keyless U.S. Treasury yield curve once and print it
+
+Configuration:
+  --config PATH              Use a custom config file (default:
+                             $XDG_CONFIG_HOME/tulip-trader/config.toml or
+                             ~/.config/tulip-trader/config.toml; TULIP_CONFIG also works)
+  --init-config              Write a commented starter config.toml
+  --force                    Allow --init-config to overwrite an existing file
+  --add TICKER               Add a ticker to the config watchlist (creates the config)
+  --name NAME                Display name for --add
+  --type TYPE                stock, etf, or bond (for --add)
+  --category NAME            With --add: category for the new ticker; otherwise
+                             filter: all, oil, latam, india, bonds, or a full name
+  --remove TICKER            Remove a ticker from the config watchlist
+  --config-path              Print the resolved config and cache paths
+
+Cache:
+  --no-cache                 Do not read or write the SQLite cache
+  --cache-stats              Print cache path, size, and row counts per table
   --dump-screenshots DIR     Render the demo screens headlessly into DIR
                              (writes .txt, .html, and .json cell dumps; polls
                              live Treasury data unless --offline is given)
@@ -53,9 +72,68 @@ struct Options {
     search: String,
     dump: Option<PathBuf>,
     size: (u16, u16),
-    poll_secs: u64,
+    poll_secs: Option<u64>,
     offline: bool,
     live_check: bool,
+    config: Option<PathBuf>,
+    init_config: bool,
+    force: bool,
+    add: Option<String>,
+    name: Option<String>,
+    asset_type: Option<String>,
+    category_name: Option<String>,
+    remove: Option<String>,
+    config_path: bool,
+    no_cache: bool,
+    cache_stats: bool,
+}
+
+/// Loaded configuration and resolved paths.
+struct Runtime {
+    config_path: PathBuf,
+    config_found: bool,
+    config: Config,
+    cache_path: PathBuf,
+    env: EnvVars,
+    poll_secs: u64,
+}
+
+impl Runtime {
+    fn providers(&self) -> ProviderConfig {
+        self.config.provider_config(&self.env)
+    }
+
+    fn open_cache(&self, no_cache: bool) -> Option<Cache> {
+        if no_cache {
+            return None;
+        }
+        match Cache::open(&self.cache_path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("warning: cache unavailable ({e}); continuing without cache");
+                None
+            }
+        }
+    }
+}
+
+fn load_runtime(opts: &Options) -> Result<Runtime, String> {
+    let env = EnvVars::from_process();
+    let (config_path, _) = config::resolve_config_path(opts.config.as_deref(), &env);
+    let (config, config_found) = Config::load(&config_path).map_err(|e| e.to_string())?;
+    let cache_path = config.cache_path(&env);
+    let poll_secs = opts
+        .poll_secs
+        .or(config.poll_secs)
+        .map_or(stream::DEFAULT_POLL_SECS, stream::clamp_poll_secs);
+    Ok(Runtime {
+        config_path,
+        config_found,
+        config,
+        cache_path,
+        env,
+        poll_secs,
+    })
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
@@ -66,9 +144,20 @@ fn parse_args() -> Result<Option<Options>, String> {
         search: String::new(),
         dump: None,
         size: (120, 36),
-        poll_secs: stream::DEFAULT_POLL_SECS,
+        poll_secs: None,
         offline: false,
         live_check: false,
+        config: None,
+        init_config: false,
+        force: false,
+        add: None,
+        name: None,
+        asset_type: None,
+        category_name: None,
+        remove: None,
+        config_path: false,
+        no_cache: false,
+        cache_stats: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -85,7 +174,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 let secs: u64 = value
                     .parse()
                     .map_err(|_| "--poll-secs must be a whole number of seconds")?;
-                opts.poll_secs = stream::clamp_poll_secs(secs);
+                opts.poll_secs = Some(stream::clamp_poll_secs(secs));
             }
             "--cash-app" => {
                 let mode = match args.peek().map(String::as_str) {
@@ -107,8 +196,20 @@ fn parse_args() -> Result<Option<Options>, String> {
             }
             "--category" => {
                 let value = args.next().ok_or("--category needs a value")?;
-                opts.category = parse_category(&value)?;
+                opts.category_name = Some(value);
             }
+            "--config" => {
+                opts.config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
+            }
+            "--init-config" => opts.init_config = true,
+            "--force" => opts.force = true,
+            "--add" => opts.add = Some(args.next().ok_or("--add needs a ticker")?),
+            "--name" => opts.name = Some(args.next().ok_or("--name needs a value")?),
+            "--type" => opts.asset_type = Some(args.next().ok_or("--type needs a value")?),
+            "--remove" => opts.remove = Some(args.next().ok_or("--remove needs a ticker")?),
+            "--config-path" => opts.config_path = true,
+            "--no-cache" => opts.no_cache = true,
+            "--cache-stats" => opts.cache_stats = true,
             "--search" => opts.search = args.next().ok_or("--search needs a value")?,
             "--dump-screenshots" => {
                 opts.dump = Some(PathBuf::from(
@@ -131,21 +232,21 @@ fn parse_args() -> Result<Option<Options>, String> {
     Ok(Some(opts))
 }
 
-fn stock_tickers() -> Vec<String> {
-    assets()
+fn stock_tickers(app: &App) -> Vec<String> {
+    app.assets
         .iter()
         .filter(|a| a.kind != tulip_trader::models::AssetType::Bond)
         .map(|a| a.ticker.to_string())
         .collect()
 }
 
-fn print_list(opts: &Options) {
-    let all = assets();
-    let visible = filter_assets(&all, opts.category, opts.cash_app, &opts.search);
+fn print_list(opts: &Options, app: &App) {
+    let all = &app.assets;
+    let visible = filter_assets(all, opts.category, opts.cash_app, &opts.search);
     println!("Tulip Trader v0.1-rust-demo   {}", ui::EXAMPLE_LABEL);
     println!(
         "{:<7} {:<22} {:<6} {:<22} {:>11} {:>8}  {:<12} Verified",
-        "Ticker", "Name", "Type", "Category", "Price (Ex.)", "1D %", "Cash App"
+        "Ticker", "Name", "Type", "Category", "Price", "1D %", "Cash App"
     );
     for a in &visible {
         println!(
@@ -154,8 +255,8 @@ fn print_list(opts: &Options) {
             a.name,
             a.kind.label(),
             a.category.label(),
-            money(a.price()),
-            format!("{:+.2}%", a.daily_change),
+            money(app.display_value(a).0),
+            format!("{:+.2}%", app.display_value(a).1),
             a.cash_app.label(),
             a.verified.map_or("-".to_string(), |d| d.iso()),
         );
@@ -184,30 +285,41 @@ fn map_key(code: KeyCode) -> Option<Key> {
     })
 }
 
-fn drain_stream(app: &mut App, handle: &StreamHandle) {
+fn drain_stream(app: &mut App, handle: &StreamHandle, mut cache: Option<&mut Cache>) {
     loop {
         match handle.rx.try_recv() {
-            Ok(event) => app.apply_stream_event(event),
+            Ok(event) => {
+                if let (Some(c), tulip_trader::stream::StreamEvent::Updated { update, .. }) =
+                    (cache.as_deref_mut(), &event)
+                {
+                    app.persist_update(c, update);
+                }
+                app.apply_stream_event(event);
+            }
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => break,
         }
     }
 }
 
-fn run_tui(opts: &Options) -> io::Result<()> {
+fn run_tui(opts: &Options, rt: &Runtime, mut cache: Option<Cache>) -> io::Result<()> {
     let mut app = App::new();
+    app.set_assets(rt.config.build_assets());
+    if let Some(c) = &cache {
+        app.hydrate_from_cache(c);
+    }
     app.category = opts.category;
     app.cash_app = opts.cash_app;
     app.query = opts.search.clone();
-    let config = ProviderConfig::from_env();
-    app.configure_stream(opts.offline, opts.poll_secs, &config);
+    let config = rt.providers();
+    app.configure_stream(opts.offline, rt.poll_secs, &config);
     let handle =
-        (!opts.offline).then(|| stream::spawn_live(&config, stock_tickers(), opts.poll_secs));
+        (!opts.offline).then(|| stream::spawn_live(&config, stock_tickers(&app), rt.poll_secs));
 
     let mut terminal = ratatui::init();
     let result = loop {
         if let Some(h) = &handle {
-            drain_stream(&mut app, h);
+            drain_stream(&mut app, h, cache.as_mut());
         }
         if let Err(e) = terminal.draw(|frame| ui::draw(frame, &app)) {
             break Err(e);
@@ -248,10 +360,15 @@ fn run_tui(opts: &Options) -> io::Result<()> {
 }
 
 /// Poll live providers in the background and wait briefly for the first results.
-fn collect_live(app: &mut App, poll_secs: u64, wait: Duration) {
-    let config = ProviderConfig::from_env();
+fn collect_live(
+    app: &mut App,
+    poll_secs: u64,
+    wait: Duration,
+    config: ProviderConfig,
+    mut cache: Option<&mut Cache>,
+) {
     app.configure_stream(false, poll_secs, &config);
-    let handle = stream::spawn_live(&config, stock_tickers(), poll_secs);
+    let handle = stream::spawn_live(&config, stock_tickers(app), poll_secs);
     let expected =
         1 + usize::from(config.stock_kind().is_some()) + usize::from(config.fred_key.is_some());
     let deadline = Instant::now() + wait;
@@ -263,22 +380,43 @@ fn collect_live(app: &mut App, poll_secs: u64, wait: Duration) {
         {
             Ok(event) => {
                 seen += 1;
+                if let (Some(c), tulip_trader::stream::StreamEvent::Updated { update, .. }) =
+                    (cache.as_deref_mut(), &event)
+                {
+                    app.persist_update(c, update);
+                }
                 app.apply_stream_event(event);
             }
             Err(_) => break,
         }
     }
-    drain_stream(app, &handle);
+    drain_stream(app, &handle, cache);
     handle.stop();
 }
 
-fn dump_screenshots(dir: &PathBuf, (width, height): (u16, u16), opts: &Options) -> io::Result<()> {
+fn dump_screenshots(
+    dir: &PathBuf,
+    (width, height): (u16, u16),
+    opts: &Options,
+    rt: &Runtime,
+    mut cache: Option<Cache>,
+) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut live = App::new();
+    live.set_assets(rt.config.build_assets());
+    if let Some(c) = &cache {
+        live.hydrate_from_cache(c);
+    }
     if opts.offline {
-        live.configure_stream(true, opts.poll_secs, &ProviderConfig::default());
+        live.configure_stream(true, rt.poll_secs, &ProviderConfig::default());
     } else {
-        collect_live(&mut live, opts.poll_secs, Duration::from_secs(15));
+        collect_live(
+            &mut live,
+            rt.poll_secs,
+            Duration::from_secs(15),
+            rt.providers(),
+            cache.as_mut(),
+        );
         println!("{}", live.stream_status_text());
     }
     for screen in Screen::ALL {
@@ -311,13 +449,14 @@ fn dump_screenshots(dir: &PathBuf, (width, height): (u16, u16), opts: &Options) 
     Ok(())
 }
 
-fn live_check() -> ExitCode {
+fn live_check(mut cache: Option<Cache>) -> ExitCode {
     let year = stream::eastern_now().0.year;
     let mut provider = TreasuryProvider::new(year);
     let started = Instant::now();
     match provider.poll(&UreqClient::default(), &[]) {
         Ok(update) => {
             println!("LIVE U.S. Treasury daily par yield curve (keyless)");
+            let cached = cache.as_mut().map(|c| c.store_update(&update));
             for q in &update.quotes {
                 println!(
                     "  {:<6} {:>6.2}%  as of {}  ({:+.2}% vs prior day)",
@@ -339,6 +478,16 @@ fn live_check() -> ExitCode {
                 started.elapsed().as_secs_f64(),
                 stream::eastern_now().1
             );
+            match cached {
+                Some(Ok(n)) => println!(
+                    "Cached {n} rows into {}",
+                    cache
+                        .as_ref()
+                        .map_or(String::new(), |c| c.path().display().to_string())
+                ),
+                Some(Err(e)) => eprintln!("warning: cache write failed: {e}"),
+                None => {}
+            }
             let _ = ProviderKind::Treasury;
             ExitCode::SUCCESS
         }
@@ -349,8 +498,135 @@ fn live_check() -> ExitCode {
     }
 }
 
+fn config_commands(opts: &Options, rt: &Runtime) -> Option<ExitCode> {
+    let path = &rt.config_path;
+    if opts.config_path {
+        println!(
+            "Config: {} ({})",
+            path.display(),
+            if rt.config_found {
+                "found"
+            } else {
+                "not created yet"
+            }
+        );
+        println!(
+            "Cache:  {}{}",
+            rt.cache_path.display(),
+            if opts.no_cache {
+                " (disabled by --no-cache)"
+            } else {
+                ""
+            }
+        );
+        return Some(ExitCode::SUCCESS);
+    }
+    if opts.init_config {
+        return Some(match config::init_config(path, opts.force) {
+            Ok(()) => {
+                println!("Wrote starter config to {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    if let Some(ticker) = &opts.add {
+        let mut cfg = rt.config.clone();
+        let result = cfg
+            .add_ticker(
+                ticker,
+                opts.name.as_deref(),
+                opts.asset_type.as_deref(),
+                opts.category_name.as_deref(),
+            )
+            .and_then(|added| cfg.save(path).map(|()| added));
+        return Some(match result {
+            Ok(added) => {
+                let t = config::normalize_ticker(ticker);
+                println!(
+                    "{} {t} in {} ({} watchlist entries)",
+                    if added { "Added" } else { "Updated" },
+                    path.display(),
+                    cfg.watchlist.len()
+                );
+                if let Some(entry) = tulip_trader::cash_app::lookup(&t) {
+                    println!(
+                        "{t} is in the verified Cash App dataset (verified {}); it will show Buyable.",
+                        entry.verified_date.iso()
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    if let Some(ticker) = &opts.remove {
+        let mut cfg = rt.config.clone();
+        if !cfg.remove_ticker(ticker) {
+            eprintln!(
+                "{} is not in the watchlist in {}",
+                config::normalize_ticker(ticker),
+                path.display()
+            );
+            return Some(ExitCode::FAILURE);
+        }
+        return Some(match cfg.save(path) {
+            Ok(()) => {
+                println!(
+                    "Removed {} from {} ({} watchlist entries)",
+                    config::normalize_ticker(ticker),
+                    path.display(),
+                    cfg.watchlist.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    if opts.cache_stats && !opts.live_check {
+        if opts.no_cache {
+            println!("Cache disabled (--no-cache)");
+            return Some(ExitCode::SUCCESS);
+        }
+        return Some(match cache::stats_for_path(&rt.cache_path) {
+            Ok(stats) => {
+                print!("{stats}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error reading cache stats: {e}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    None
+}
+
+/// Resolve --category: built-in names and aliases, or a custom category name.
+fn resolve_category_filter(opts: &mut Options) {
+    let Some(name) = opts.category_name.clone() else {
+        return;
+    };
+    if opts.add.is_some() {
+        return;
+    }
+    opts.category = match parse_category(&name) {
+        Ok(c) => c,
+        Err(_) => Some(config::category_from_name(&name)),
+    };
+}
+
 fn main() -> ExitCode {
-    let opts = match parse_args() {
+    let mut opts = match parse_args() {
         Ok(Some(opts)) => opts,
         Ok(None) => return ExitCode::SUCCESS,
         Err(msg) => {
@@ -358,17 +634,37 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    resolve_category_filter(&mut opts);
+    let rt = match load_runtime(&opts) {
+        Ok(rt) => rt,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Some(code) = config_commands(&opts, &rt) {
+        return code;
+    }
 
     if opts.live_check {
         if opts.offline {
             eprintln!("--live-check cannot be combined with --offline");
             return ExitCode::from(2);
         }
-        return live_check();
+        let code = live_check(rt.open_cache(opts.no_cache));
+        if opts.cache_stats && !opts.no_cache {
+            match cache::stats_for_path(&rt.cache_path) {
+                Ok(stats) => print!("{stats}"),
+                Err(e) => eprintln!("error reading cache stats: {e}"),
+            }
+        }
+        return code;
     }
 
     if let Some(dir) = &opts.dump {
-        return match dump_screenshots(dir, opts.size, &opts) {
+        let cache = rt.open_cache(opts.no_cache);
+        return match dump_screenshots(dir, opts.size, &opts, &rt, cache) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error writing screenshots: {e}");
@@ -378,12 +674,18 @@ fn main() -> ExitCode {
     }
 
     if opts.list || !io::stdout().is_terminal() {
-        print_list(&opts);
+        let mut app = App::new();
+        app.set_assets(rt.config.build_assets());
+        if let Some(c) = rt.open_cache(opts.no_cache) {
+            app.hydrate_from_cache(&c);
+        }
+        print_list(&opts, &app);
         let _ = io::stdout().flush();
         return ExitCode::SUCCESS;
     }
 
-    match run_tui(&opts) {
+    let cache = rt.open_cache(opts.no_cache);
+    match run_tui(&opts, &rt, cache) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("terminal error: {e}");

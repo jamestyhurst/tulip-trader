@@ -13,7 +13,7 @@ An open-source, multi-asset terminal tracker for stocks, ETFs, bonds, and commod
 - Non-blocking background polling with backoff on errors: keyless U.S. Treasury yields plus pluggable Finnhub, Massive, and FRED providers.
 - Cash App filter backed by 130 manually verified securities in [`data/cash_app_verified.json`](data/cash_app_verified.json): 128 resolved tickers and 2 ambiguous fund names awaiting ticker confirmation.
 
-This initial watchlist contains 13 assets. The persistent SQLite cache, live SEC N-PORT holdings, and native packaging are tracked in [GitHub issues](https://github.com/jamestyhurst/tulip-trader/issues).
+The default watchlist contains 13 assets and can be customized in `config.toml`. Live results are saved to a local SQLite cache. Live SEC N-PORT holdings and native packaging are tracked in [GitHub issues](https://github.com/jamestyhurst/tulip-trader/issues).
 
 ## Quickstart
 
@@ -39,6 +39,21 @@ cargo run -- --help               # Show all options
 | `r` | Refresh now |
 | `q` | Quit |
 
+## Configuration and cache
+
+The config file lives at `$XDG_CONFIG_HOME/tulip-trader/config.toml` (or `~/.config/tulip-trader/config.toml`). Use `--config PATH` or `TULIP_CONFIG` to point somewhere else. It can set `poll_secs`, `cache_path`, `[api_keys]` (`finnhub`, `massive`, `fred`), and `[[watchlist]]` entries (`ticker`, `name`, `asset_type`, `category`, `cash_app_override`). Environment variables always override API keys in the file. If the watchlist is empty, the built-in 13 assets are used. Tickers from the verified Cash App dataset show as Buyable automatically, and custom category names appear in the category cycle.
+
+The SQLite cache (compiled into the binary) defaults to `$XDG_CACHE_HOME/tulip-trader/cache.db` (or `~/.cache/tulip-trader/cache.db`). On startup, previously fetched quotes, the 10-year Treasury history, and CPI are restored and marked `CACHE` in the `Src` column until a fresh poll marks them `LIVE`. Cache write failures only produce a warning.
+
+```bash
+tulip-trader --init-config                 # Write a commented starter config (won't overwrite unless --force)
+tulip-trader --add AAPL --name Apple --type stock --category Tech
+tulip-trader --remove AAPL                 # Remove a ticker from the config watchlist
+tulip-trader --config-path                 # Print the resolved config and cache paths
+tulip-trader --cache-stats                 # Show cache path, size, and row counts
+tulip-trader --no-cache                    # Run without reading or writing the cache
+```
+
 ## Market data
 
 U.S. Treasury data works without a key. For other data, bring your own API keys:
@@ -49,7 +64,7 @@ U.S. Treasury data works without a key. For other data, bring your own API keys:
 | `MASSIVE_API_KEY` | Previous-day stock and ETF closes (used if Finnhub is not set) |
 | `FRED_API_KEY` | US CPI for the macro overlay |
 
-Export the variables in your shell before running; do not commit keys to the repository.
+Export the variables in your shell before running; do not commit keys to the repository. Keys can also go in `[api_keys]` in `config.toml`, but environment variables take precedence.
 
 ## Development
 
