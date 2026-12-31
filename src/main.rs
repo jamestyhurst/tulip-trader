@@ -16,6 +16,9 @@ use tulip_trader::capture::{self, Screen};
 use tulip_trader::config::{self, Config, EnvVars};
 use tulip_trader::filters::{filter_assets, parse_category};
 use tulip_trader::models::{CashAppFilterMode, Category};
+use tulip_trader::providers::edgar::{
+    self, EdgarClient, EdgarEndpoints, HoldingsEvent, fetch_fund_map, fetch_lookthrough,
+};
 use tulip_trader::providers::treasury::TreasuryProvider;
 use tulip_trader::providers::{MarketDataProvider, ProviderKind, UreqClient};
 use tulip_trader::stream::{self, ProviderConfig, StreamHandle};
@@ -55,6 +58,12 @@ Configuration:
 Cache:
   --no-cache                 Do not read or write the SQLite cache
   --cache-stats              Print cache path, size, and row counts per table
+
+SEC EDGAR N-PORT holdings (keyless):
+  --holdings TICKER          Print the full SEC N-PORT holdings of an ETF
+                             (cached copy if present, otherwise fetched live)
+  --top N                    With --holdings: show only the N largest holdings
+  --refresh-holdings         With --holdings: refetch from SEC EDGAR even if cached
   --dump-screenshots DIR     Render the demo screens headlessly into DIR
                              (writes .txt, .html, and .json cell dumps; polls
                              live Treasury data unless --offline is given)
@@ -86,6 +95,9 @@ struct Options {
     config_path: bool,
     no_cache: bool,
     cache_stats: bool,
+    holdings: Option<String>,
+    top: Option<usize>,
+    refresh_holdings: bool,
 }
 
 /// Loaded configuration and resolved paths.
@@ -158,6 +170,9 @@ fn parse_args() -> Result<Option<Options>, String> {
         config_path: false,
         no_cache: false,
         cache_stats: false,
+        holdings: None,
+        top: None,
+        refresh_holdings: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -210,6 +225,14 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--config-path" => opts.config_path = true,
             "--no-cache" => opts.no_cache = true,
             "--cache-stats" => opts.cache_stats = true,
+            "--holdings" => {
+                opts.holdings = Some(args.next().ok_or("--holdings needs a ticker")?);
+            }
+            "--top" => {
+                let value = args.next().ok_or("--top needs a number")?;
+                opts.top = Some(value.parse().map_err(|_| "--top must be a whole number")?);
+            }
+            "--refresh-holdings" => opts.refresh_holdings = true,
             "--search" => opts.search = args.next().ok_or("--search needs a value")?,
             "--dump-screenshots" => {
                 opts.dump = Some(PathBuf::from(
@@ -307,6 +330,7 @@ fn run_tui(opts: &Options, rt: &Runtime, mut cache: Option<Cache>) -> io::Result
     app.set_assets(rt.config.build_assets());
     if let Some(c) = &cache {
         app.hydrate_from_cache(c);
+        app.hydrate_holdings_from_cache(c);
     }
     app.category = opts.category;
     app.cash_app = opts.cash_app;
@@ -315,11 +339,23 @@ fn run_tui(opts: &Options, rt: &Runtime, mut cache: Option<Cache>) -> io::Result
     app.configure_stream(opts.offline, rt.poll_secs, &config);
     let handle =
         (!opts.offline).then(|| stream::spawn_live(&config, stock_tickers(&app), rt.poll_secs));
+    // Background SEC EDGAR N-PORT look-through: only ETFs without cached holdings.
+    let holdings_handle = (!opts.offline).then(|| {
+        edgar::spawn_holdings_worker(rt.config.sec_user_agent(&rt.env), EdgarEndpoints::default())
+    });
+    if let Some(h) = &holdings_handle {
+        let missing = app.etfs_missing_holdings();
+        app.mark_holdings_pending(&missing);
+        h.fetch(missing);
+    }
 
     let mut terminal = ratatui::init();
     let result = loop {
         if let Some(h) = &handle {
             drain_stream(&mut app, h, cache.as_mut());
+        }
+        if let Some(h) = &holdings_handle {
+            drain_holdings(&mut app, h, cache.as_mut());
         }
         if let Err(e) = terminal.draw(|frame| ui::draw(frame, &app)) {
             break Err(e);
@@ -341,6 +377,20 @@ fn run_tui(opts: &Options, rt: &Runtime, mut cache: Option<Cache>) -> io::Result
                     {
                         h.refresh_now();
                     }
+                    if app.take_holdings_refresh_request()
+                        && let Some(h) = &holdings_handle
+                    {
+                        // Refresh the selected ETF's holdings, or every ETF if
+                        // the selection is not an ETF.
+                        let targets = match app.selected_asset() {
+                            Some(a) if app.etf_tickers().iter().any(|t| t == a.ticker) => {
+                                vec![a.ticker.to_string()]
+                            }
+                            _ => app.etf_tickers(),
+                        };
+                        app.mark_holdings_pending(&targets);
+                        h.fetch(targets);
+                    }
                     if app.should_quit {
                         break Ok(());
                     }
@@ -356,7 +406,127 @@ fn run_tui(opts: &Options, rt: &Runtime, mut cache: Option<Cache>) -> io::Result
     if let Some(h) = handle {
         h.stop();
     }
+    if let Some(h) = holdings_handle {
+        h.stop();
+    }
     result
+}
+
+fn drain_holdings(app: &mut App, handle: &edgar::HoldingsHandle, mut cache: Option<&mut Cache>) {
+    while let Ok(event) = handle.rx.try_recv() {
+        if let (Some(c), HoldingsEvent::Loaded(l)) = (cache.as_deref_mut(), &event) {
+            app.persist_lookthrough(c, l);
+        }
+        app.apply_holdings_event(event);
+    }
+}
+
+/// --holdings TICKER: print full SEC N-PORT holdings.
+fn holdings_command(opts: &Options, rt: &Runtime, ticker: &str) -> ExitCode {
+    let ticker = ticker.trim().to_ascii_uppercase();
+    let mut cache = rt.open_cache(opts.no_cache);
+    let mut rows: Vec<(String, f64)> = Vec::new();
+    let mut filing_date = None;
+    let mut report_date = None;
+    let mut series = None;
+    let mut source = "";
+
+    if !opts.refresh_holdings
+        && let Some(c) = &cache
+        && let Ok(Some(cached)) = c.latest_lookthrough(&ticker)
+        && !cached.holdings.is_empty()
+    {
+        filing_date = cached.filing.filing_date;
+        report_date = cached.filing.report_date;
+        series = cached.filing.series_id;
+        rows = cached
+            .holdings
+            .into_iter()
+            .map(|h| (h.holding_name, h.weight_pct))
+            .collect();
+        source = "CACHE";
+    }
+
+    if rows.is_empty() {
+        if opts.offline {
+            eprintln!("error: no cached SEC N-PORT holdings for {ticker} and --offline is set");
+            return ExitCode::FAILURE;
+        }
+        let ua = rt.config.sec_user_agent(&rt.env);
+        let mut client = EdgarClient::new(&ua);
+        let endpoints = EdgarEndpoints::default();
+        let fetched = fetch_fund_map(&mut client, &endpoints)
+            .and_then(|map| fetch_lookthrough(&mut client, &endpoints, &map, &ticker));
+        match fetched {
+            Ok(l) => {
+                if let Some(c) = cache.as_mut() {
+                    let filing = cache::CachedFiling {
+                        filing_date: Some(l.filing_date),
+                        series_id: Some(l.series_id.clone()),
+                        series_name: l.series_name.clone(),
+                        accession: Some(l.accession.clone()),
+                        report_date: l.report_date,
+                    };
+                    let stored: Vec<(String, f64, Option<f64>)> = l
+                        .holdings
+                        .iter()
+                        .map(|h| (h.name.clone(), h.weight_pct, h.value_usd))
+                        .collect();
+                    if let Err(e) = c.store_lookthrough(&ticker, &filing, &stored) {
+                        eprintln!("warning: could not cache holdings: {e}");
+                    }
+                }
+                filing_date = Some(l.filing_date);
+                report_date = l.report_date;
+                series = Some(l.series_id.clone());
+                rows = l
+                    .holdings
+                    .iter()
+                    .map(|h| (h.name.clone(), h.weight_pct))
+                    .collect();
+                source = "LIVE";
+            }
+            Err(e) => {
+                eprintln!("error: SEC EDGAR N-PORT lookup for {ticker} failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let total = rows.len();
+    println!("{ticker}  SEC EDGAR N-PORT holdings  [{source}]");
+    println!(
+        "Filing date: {}{}",
+        filing_date.map_or("-".to_string(), |d| d.iso()),
+        series.map_or(String::new(), |x| format!("   Series: {x}"))
+    );
+    if let Some(r) = report_date {
+        println!("Portfolio as of (reporting period): {}", r.iso());
+    }
+    let shown = opts.top.map_or(total, |n| n.min(total));
+    if shown < total {
+        println!("Holdings: {total} (showing top {shown})");
+    } else {
+        println!("Holdings: {total}");
+    }
+    let name_width = rows
+        .iter()
+        .take(shown)
+        .map(|(n, _)| n.chars().count())
+        .max()
+        .unwrap_or(7)
+        .clamp(7, 60);
+    println!(
+        "{:>4}  {:<name_width$}  {:>9}",
+        "Rank", "Holding", "Weight %"
+    );
+    for (i, (name, weight)) in rows.iter().take(shown).enumerate() {
+        let weight_text = format!("{weight:.4}");
+        println!("{:>4}  {:<name_width$}  {:>9}", i + 1, name, weight_text);
+    }
+    let sum: f64 = rows.iter().map(|(_, w)| w).sum();
+    println!("Total weight: {sum:.2}%");
+    ExitCode::SUCCESS
 }
 
 /// Poll live providers in the background and wait briefly for the first results.
@@ -406,6 +576,7 @@ fn dump_screenshots(
     live.set_assets(rt.config.build_assets());
     if let Some(c) = &cache {
         live.hydrate_from_cache(c);
+        live.hydrate_holdings_from_cache(c);
     }
     if opts.offline {
         live.configure_stream(true, rt.poll_secs, &ProviderConfig::default());
@@ -592,7 +763,7 @@ fn config_commands(opts: &Options, rt: &Runtime) -> Option<ExitCode> {
             }
         });
     }
-    if opts.cache_stats && !opts.live_check {
+    if opts.cache_stats && !opts.live_check && opts.holdings.is_none() {
         if opts.no_cache {
             println!("Cache disabled (--no-cache)");
             return Some(ExitCode::SUCCESS);
@@ -644,6 +815,17 @@ fn main() -> ExitCode {
     };
 
     if let Some(code) = config_commands(&opts, &rt) {
+        return code;
+    }
+
+    if let Some(ticker) = opts.holdings.clone() {
+        let code = holdings_command(&opts, &rt, &ticker);
+        if opts.cache_stats && !opts.no_cache {
+            match cache::stats_for_path(&rt.cache_path) {
+                Ok(stats) => print!("{stats}"),
+                Err(e) => eprintln!("error reading cache stats: {e}"),
+            }
+        }
         return code;
     }
 

@@ -172,6 +172,9 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_path: Option<PathBuf>,
     pub api_keys: ApiKeys,
+    /// Declared User-Agent for SEC EDGAR requests (TULIP_SEC_USER_AGENT wins).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sec_user_agent: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watchlist: Vec<WatchlistEntry>,
 }
@@ -214,6 +217,10 @@ pub const STARTER_CONFIG: &str = r#"# Tulip Trader configuration.
 # SQLite cache location. Default: $XDG_CACHE_HOME/tulip-trader/cache.db
 # (or ~/.cache/tulip-trader/cache.db).
 # cache_path = "/path/to/cache.db"
+
+# Declared User-Agent sent to SEC EDGAR for N-PORT ETF holdings (fair-access
+# policy asks for an identifying User-Agent). TULIP_SEC_USER_AGENT overrides it.
+# sec_user_agent = "TulipTrader/0.1 (https://github.com/jamestyhurst/tulip-trader)"
 
 # Bring-your-own API keys. Environment variables FINNHUB_API_KEY,
 # MASSIVE_API_KEY, and FRED_API_KEY always take precedence over these values.
@@ -298,6 +305,19 @@ impl Config {
             massive_key: pick("MASSIVE_API_KEY", &self.api_keys.massive),
             fred_key: pick("FRED_API_KEY", &self.api_keys.fred),
         }
+    }
+
+    /// SEC EDGAR User-Agent: TULIP_SEC_USER_AGENT, else config, else default.
+    pub fn sec_user_agent(&self, env: &EnvVars) -> String {
+        env.get_str("TULIP_SEC_USER_AGENT")
+            .or_else(|| {
+                self.sec_user_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| crate::providers::edgar::DEFAULT_SEC_USER_AGENT.to_string())
     }
 
     /// Watchlist entries as currently configured, or the built-in 13 assets

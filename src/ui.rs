@@ -980,7 +980,13 @@ fn find_axis_corner(buf: &Buffer, area: Rect) -> Option<(u16, u16)> {
 fn draw_side_pane(frame: &mut Frame, area: Rect, app: &App) {
     let selected = app.selected_asset();
     let title = match selected {
-        Some(a) if !a.holdings.is_empty() => format!(" ETF Look-Through · {} ", a.ticker),
+        Some(a)
+            if !a.holdings.is_empty()
+                || a.kind == AssetType::Etf
+                || app.etf_holdings(a.ticker).is_some() =>
+        {
+            format!(" ETF Look-Through · {} ", a.ticker)
+        }
         Some(a) => format!(" Details · {} ", a.ticker),
         None => " Details ".to_string(),
     };
@@ -1013,36 +1019,107 @@ fn draw_side_pane(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(vec![left, Span::raw(" ".repeat(pad)), right])
     };
 
-    if !asset.holdings.is_empty() {
-        match asset.nport_date {
-            Some(d) => lines.push(Line::from(label(&format!(
-                "SEC N-PORT Filing Date: {}",
-                d.iso()
-            )))),
-            None => lines.push(Line::from(label(asset.note))),
+    let real = app.etf_holdings(asset.ticker);
+    if let Some(real) = real {
+        let badge_color = match real.source {
+            crate::app::HoldingsSource::Live => GREEN,
+            crate::app::HoldingsSource::Cached => ORANGE,
+        };
+        let filed = real.filing_date.iso();
+        let long = format!("SEC N-PORT Filing Date: {filed}");
+        let head_text = if long.chars().count() + 8 <= width {
+            long
+        } else {
+            format!("N-PORT filed: {filed}")
+        };
+        let mut head = vec![label(&head_text)];
+        head.push(Span::styled(
+            format!(" [{}]", real.source.badge()),
+            Style::default().fg(badge_color).bold(),
+        ));
+        lines.push(Line::from(head));
+        if let Some(r) = real.report_date {
+            lines.push(Line::from(label(&format!("Portfolio as of: {}", r.iso()))));
         }
-        lines.push(Line::from(Span::styled(
-            "Illustrative holdings — EXAMPLE DATA",
-            Style::default().fg(ORANGE),
-        )));
+        let total = real.holdings.len();
+        // Header lines above plus the footer below leave this many rows.
+        let used = lines.len() + 9;
+        let rows = (inner.height as usize).saturating_sub(used).max(1);
+        let start = app
+            .holdings_scroll()
+            .min(total.saturating_sub(rows.max(1)))
+            .min(total.saturating_sub(1));
+        let end = (start + rows).min(total);
+        let first = if total == 0 { 0 } else { start + 1 };
+        let long = format!("Showing {first}–{end} of {total} holdings • [ / ] scroll");
+        let short = format!("{first}–{end} of {total} • [ / ] scroll");
+        let showing = if long.chars().count() <= width {
+            long
+        } else {
+            short
+        };
+        lines.push(Line::from(label(&showing)));
         lines.push(row(
             Span::styled("Holding", Style::default().fg(TEXT).bold()),
             Span::styled("Weight", Style::default().fg(TEXT).bold()),
         ));
-        let mut total = 0.0;
-        for h in asset.holdings {
-            total += h.weight;
+        let name_width = width.saturating_sub(9);
+        for h in &real.holdings[start..end] {
+            let mut name = h.name.clone();
+            if name.chars().count() > name_width && name_width > 1 {
+                name = name.chars().take(name_width - 1).collect::<String>() + "…";
+            }
             lines.push(row(
-                Span::styled(h.name, Style::default().fg(TEXT)),
-                Span::styled(format!("{:.1}%", h.weight), Style::default().fg(PINK)),
+                Span::styled(name, Style::default().fg(TEXT)),
+                Span::styled(format!("{:.2}%", h.weight_pct), Style::default().fg(PINK)),
             ));
         }
-        let other = 100.0 - total;
-        if other > 0.05 {
+    } else if !asset.holdings.is_empty() || asset.kind == AssetType::Etf {
+        match asset.nport_date {
+            Some(d) => lines.push(Line::from(vec![
+                label(&format!("SEC N-PORT Filing Date: {}", d.iso())),
+                Span::styled(" [EX]", Style::default().fg(ORANGE).bold()),
+            ])),
+            None => lines.push(Line::from(label(asset.note))),
+        }
+        let status = if app.holdings_pending(asset.ticker) {
+            "Fetching SEC N-PORT holdings…".to_string()
+        } else if let Some(err) = app.holdings_error(asset.ticker) {
+            format!("SEC N-PORT unavailable: {err}")
+        } else {
+            String::new()
+        };
+        if !status.is_empty() {
+            let mut short = status;
+            if short.chars().count() > width && width > 1 {
+                short = short.chars().take(width - 1).collect::<String>() + "…";
+            }
+            lines.push(Line::from(Span::styled(short, Style::default().fg(MUTED))));
+        }
+        if !asset.holdings.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Illustrative holdings — EXAMPLE DATA",
+                Style::default().fg(ORANGE),
+            )));
             lines.push(row(
-                Span::styled("Other holdings", Style::default().fg(MUTED)),
-                Span::styled(format!("{other:.1}%"), Style::default().fg(MUTED)),
+                Span::styled("Holding", Style::default().fg(TEXT).bold()),
+                Span::styled("Weight", Style::default().fg(TEXT).bold()),
             ));
+            let mut total = 0.0;
+            for h in asset.holdings {
+                total += h.weight;
+                lines.push(row(
+                    Span::styled(h.name, Style::default().fg(TEXT)),
+                    Span::styled(format!("{:.1}%", h.weight), Style::default().fg(PINK)),
+                ));
+            }
+            let other = 100.0 - total;
+            if other > 0.05 {
+                lines.push(row(
+                    Span::styled("Other holdings", Style::default().fg(MUTED)),
+                    Span::styled(format!("{other:.1}%"), Style::default().fg(MUTED)),
+                ));
+            }
         }
     } else {
         lines.push(Line::from(Span::styled(
