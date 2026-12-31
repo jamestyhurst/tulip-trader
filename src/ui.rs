@@ -95,14 +95,25 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let visible = app.visible();
     let search_rows = u16::from(app.searching || !app.query.is_empty());
+    let prompt_rows = u16::from(app.prompt_row_visible());
     let table_rows = (visible.len().max(1) as u16) + 3; // header + borders
-    let [header, stream, filters, search, table, details, footer] = Layout::vertical([
+    let [
+        header,
+        stream,
+        filters,
+        search,
+        table,
+        details,
+        prompt,
+        footer,
+    ] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(2),
         Constraint::Length(search_rows),
         Constraint::Length(table_rows),
         Constraint::Min(10),
+        Constraint::Length(prompt_rows),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -115,10 +126,17 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     draw_table(frame, table, app, &visible);
 
-    let [chart_area, side_area] =
-        Layout::horizontal([Constraint::Min(40), Constraint::Length(44)]).areas(details);
-    draw_chart_pane(frame, chart_area, app);
-    draw_side_pane(frame, side_area, app);
+    if app.show_lookthrough() {
+        let [chart_area, side_area] =
+            Layout::horizontal([Constraint::Min(40), Constraint::Length(44)]).areas(details);
+        draw_chart_pane(frame, chart_area, app);
+        draw_side_pane(frame, side_area, app);
+    } else {
+        draw_chart_pane(frame, details, app);
+    }
+    if prompt_rows == 1 {
+        draw_prompt(frame, prompt, app);
+    }
     draw_footer(frame, footer);
 }
 
@@ -258,10 +276,19 @@ fn draw_search(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_table(frame: &mut Frame, area: Rect, app: &App, visible: &[&Asset]) {
+    let hidden_note = if app.show_hidden() && app.ignored_count() > 0 {
+        format!(" · {} hidden shown", app.ignored_count())
+    } else if app.ignored_count() > 0 {
+        format!(" · {} hidden", app.ignored_count())
+    } else {
+        String::new()
+    };
     let title = format!(
-        " Watchlist · {} of {} assets ",
+        " Watchlist · {} of {} assets{}{} ",
         visible.len(),
-        app.assets.len()
+        app.assets.len(),
+        hidden_note,
+        app.sort_indicator()
     );
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -284,6 +311,12 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App, visible: &[&Asset]) {
 
     let rows = visible.iter().enumerate().map(|(i, asset)| {
         let bg = if i % 2 == 1 { STRIPE } else { BG };
+        let hidden = app.is_ignored(asset.ticker);
+        let name = if hidden {
+            format!("{} [HIDDEN]", asset.name)
+        } else {
+            asset.name.to_string()
+        };
         let verified = asset.verified.map_or("—".to_string(), |d| d.iso());
         let (value, change) = app.display_value(asset);
         let value_text = if app.shows_yield(asset.ticker) {
@@ -299,7 +332,7 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App, visible: &[&Asset]) {
         };
         Row::new(vec![
             Cell::from(Span::styled(asset.ticker, Style::default().bold())),
-            Cell::from(asset.name),
+            Cell::from(name),
             Cell::from(Span::styled(asset.kind.label(), Style::default().fg(MUTED))),
             Cell::from(asset.category.label()),
             Cell::from(Line::from(value_text).alignment(Alignment::Right)),
@@ -320,7 +353,14 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App, visible: &[&Asset]) {
             )),
             Cell::from(Span::styled(verified, Style::default().fg(MUTED))),
         ])
-        .style(Style::default().fg(TEXT).bg(bg))
+        .style(if hidden {
+            Style::default()
+                .fg(MUTED)
+                .bg(bg)
+                .add_modifier(ratatui::style::Modifier::DIM)
+        } else {
+            Style::default().fg(TEXT).bg(bg)
+        })
     });
 
     let widths = [
@@ -354,8 +394,13 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App, visible: &[&Asset]) {
             width: area.width.saturating_sub(4),
             height: 1,
         };
+        let msg = if app.assets.is_empty() {
+            "Watchlist is empty. Press [a] to add a ticker."
+        } else {
+            "No assets match these filters."
+        };
         frame.render_widget(
-            Paragraph::new("No assets match these filters.").style(Style::default().fg(MUTED)),
+            Paragraph::new(msg).style(Style::default().fg(MUTED)),
             msg_area,
         );
     }
@@ -455,6 +500,32 @@ fn draw_chart_pane(frame: &mut Frame, area: Rect, app: &App) {
     };
     let data = ChartData::build(app, asset);
     let cursor = app.cursor_index();
+    if data.dates.is_empty() {
+        let (value, _) = app.display_value(asset);
+        let mut lines = vec![Line::from(Span::styled(
+            "No price history yet for this ticker.",
+            Style::default().fg(MUTED),
+        ))];
+        if value != 0.0 {
+            lines.push(Line::from(label(&format!(
+                "Latest quote: {}",
+                money(value)
+            ))));
+        } else {
+            lines.push(Line::from(label(
+                "History and quotes appear once a data provider or the local cache has data.",
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(MUTED).bg(SURFACE)),
+            Rect {
+                x: inner.x + 1,
+                width: inner.width.saturating_sub(2),
+                ..inner
+            },
+        );
+        return;
+    }
 
     let [
         legend_area,
@@ -1175,26 +1246,74 @@ fn draw_side_pane(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+fn draw_prompt(frame: &mut Frame, area: Rect, app: &App) {
+    let style = Style::default().bg(HEADER_BG);
+    let text = if app.adding {
+        format!(
+            " Add ticker (e.g. NVDA or NVDA,Tech): {}▏  [Enter] add  [Esc] cancel",
+            app.add_input
+        )
+    } else {
+        format!(" {}", app.notice.as_deref().unwrap_or(""))
+    };
+    frame.render_widget(
+        Paragraph::new(text).style(style.fg(ORANGE).bold()),
+        Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(2),
+            ..area
+        },
+    );
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect) {
     let style = Style::default().bg(PANEL);
     frame.render_widget(Block::default().style(style), area);
     let keys = [
-        ("[j/k]", "Asset"),
+        ("[j/k]", "Move"),
         ("[←/→]", "Inspect"),
-        ("[c]", "Cash App"),
-        ("[g]", "Category"),
+        ("[c]", "Cash"),
+        ("[g]", "Cat"),
         ("[m]", "Macro"),
-        ("[/]", "Search"),
+        ("[/]", "Find"),
+        ("[a]", "Add"),
+        ("[x]", "Hide"),
+        ("[H]", "Hidden"),
+        ("[s/S]", "Sort"),
+        ("[L]", "Pane"),
         ("[r]", "Refresh"),
         ("[q]", "Quit"),
     ];
-    let mut spans = Vec::new();
-    for (key, text) in keys {
-        spans.push(Span::styled(key, Style::default().fg(PINK).bold()));
-        spans.push(Span::styled(
-            format!(" {text}   "),
-            Style::default().fg(TEXT),
-        ));
+    // Pick the most spacious layout that fits: wide gaps, narrow gaps, then
+    // narrow gaps without the space between each key and its label.
+    let avail = area.width.saturating_sub(2) as usize;
+    let base: usize = keys
+        .iter()
+        .map(|(k, t)| Span::raw(*k).width() + t.chars().count())
+        .sum();
+    let gaps = keys.len() - 1;
+    let spaced = base + keys.len();
+    let (gap, tight) = if spaced + 3 * gaps < avail {
+        ("   ", false)
+    } else if spaced + 2 * gaps < avail {
+        ("  ", false)
+    } else if spaced + gaps < avail {
+        (" ", false)
+    } else {
+        (" ", true)
+    };
+    let mut spans = vec![Span::raw(" ")];
+    for (i, (key, text)) in keys.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(gap));
+        }
+        spans.push(Span::styled(*key, Style::default().fg(PINK).bold()));
+        let label = if tight {
+            (*text).to_string()
+        } else {
+            format!(" {text}")
+        };
+        spans.push(Span::styled(label, Style::default().fg(TEXT)));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(style),

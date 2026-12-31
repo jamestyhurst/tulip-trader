@@ -2,8 +2,11 @@
 
 use crate::filters::filter_assets;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::cache::{CPI_INDEX_SERIES, Cache, provider_from_name};
+use crate::cash_app;
+use crate::config::{Config, SortField, normalize_ticker};
 use crate::models::{Asset, AssetType, CashAppFilterMode, Category, Date, MacroPoint, PricePoint};
 use crate::providers::edgar::{HoldingsEvent, NportHolding};
 use crate::providers::fred::index_to_yoy;
@@ -170,6 +173,19 @@ pub struct App {
     holdings_pending: Vec<String>,
     /// Set by r; the main loop asks the holdings worker to refetch.
     holdings_refresh_requested: bool,
+    /// Local configuration (watchlist, ignored tickers, view preferences).
+    config: Config,
+    /// Where customization is saved. `None` keeps changes in memory only
+    /// (unit tests and screenshot dumps).
+    config_path: Option<PathBuf>,
+    /// Whether ignored tickers are shown (dimmed, marked `[HIDDEN]`).
+    show_hidden: bool,
+    /// True while the inline add-ticker prompt is open.
+    pub adding: bool,
+    /// Text typed into the add-ticker prompt.
+    pub add_input: String,
+    /// Short confirmation or error shown in the prompt row.
+    pub notice: Option<String>,
 }
 
 impl Default for App {
@@ -206,6 +222,290 @@ impl App {
             holdings_scroll_ticker: Some("XLE".to_string()),
             holdings_pending: Vec::new(),
             holdings_refresh_requested: false,
+            config: Config::default(),
+            config_path: None,
+            show_hidden: false,
+            adding: false,
+            add_input: String::new(),
+            notice: None,
+        }
+    }
+
+    /// Attach the loaded configuration. Changes are saved to `path` when it is
+    /// `Some`; pass `None` to keep changes in memory only.
+    pub fn attach_config(&mut self, config: Config, path: Option<PathBuf>) {
+        self.config = config;
+        self.config_path = path;
+        self.assets = self.config.build_assets();
+        self.reconcile_selection();
+    }
+
+    /// The local configuration as currently held in memory.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Whether customization is written to disk.
+    pub fn persistence_enabled(&self) -> bool {
+        self.config_path.is_some()
+    }
+
+    /// Apply saved view defaults (category and Cash App filter) unless the
+    /// command line already chose them.
+    pub fn apply_view_defaults(&mut self, category_from_cli: bool, cash_app_from_cli: bool) {
+        if !category_from_cli
+            && let Some(name) = self
+                .config
+                .view
+                .default_category
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("all"))
+        {
+            self.category = Some(crate::config::category_from_name(name));
+        }
+        if !cash_app_from_cli
+            && let Some(mode) = self.config.view.default_cash_app_filter.as_deref()
+        {
+            self.cash_app = parse_cash_app_filter(mode).unwrap_or(self.cash_app);
+        }
+        self.reconcile_selection();
+    }
+
+    /// Save the configuration locally when persistence is enabled.
+    fn persist_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        if let Err(e) = self.config.save(&path) {
+            self.notice = Some(format!("Could not save {}: {e}", path.display()));
+        }
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn is_ignored(&self, ticker: &str) -> bool {
+        self.config.is_ignored(ticker)
+    }
+
+    pub fn ignored_count(&self) -> usize {
+        self.config.ignored.len()
+    }
+
+    pub fn sort_field(&self) -> SortField {
+        self.config.view.sort_by
+    }
+
+    pub fn sort_desc(&self) -> bool {
+        self.config.view.sort_desc
+    }
+
+    /// Short sort indicator for the watchlist title, empty for default order.
+    pub fn sort_indicator(&self) -> String {
+        match self.config.view.sort_by {
+            SortField::Default if !self.config.view.sort_desc => String::new(),
+            field => format!(
+                " · sort: {} {}",
+                field.label(),
+                if self.config.view.sort_desc {
+                    "↓"
+                } else {
+                    "↑"
+                }
+            ),
+        }
+    }
+
+    pub fn show_lookthrough(&self) -> bool {
+        self.config.view.show_lookthrough
+    }
+
+    /// True when the prompt/notice row should be drawn.
+    pub fn prompt_row_visible(&self) -> bool {
+        self.adding || self.notice.is_some()
+    }
+
+    fn sort_visible(&self, rows: &mut [&Asset]) {
+        use std::cmp::Ordering;
+        let field = self.config.view.sort_by;
+        match field {
+            SortField::Default => {}
+            SortField::Ticker => rows.sort_by(|a, b| a.ticker.cmp(b.ticker)),
+            SortField::Price => rows.sort_by(|a, b| {
+                self.display_value(a)
+                    .0
+                    .partial_cmp(&self.display_value(b).0)
+                    .unwrap_or(Ordering::Equal)
+            }),
+            SortField::Change1d => rows.sort_by(|a, b| {
+                self.display_value(a)
+                    .1
+                    .partial_cmp(&self.display_value(b).1)
+                    .unwrap_or(Ordering::Equal)
+            }),
+        }
+        if self.config.view.sort_desc {
+            rows.reverse();
+        }
+    }
+
+    /// Open the inline add-ticker prompt (`a`).
+    pub fn start_add(&mut self) {
+        self.adding = true;
+        self.add_input.clear();
+        self.notice = None;
+    }
+
+    /// Add the ticker typed into the prompt. Accepts `TICKER` or
+    /// `TICKER,Category`. Returns the normalized ticker when added or updated.
+    pub fn submit_add(&mut self) -> Option<String> {
+        let raw = self.add_input.trim().to_string();
+        self.adding = false;
+        self.add_input.clear();
+        if raw.is_empty() {
+            self.notice = Some("No ticker entered".to_string());
+            return None;
+        }
+        let (ticker, category) = match raw.split_once(',') {
+            Some((t, c)) => (t.trim(), Some(c.trim()).filter(|c| !c.is_empty())),
+            None => (raw.as_str(), None),
+        };
+        let ticker = normalize_ticker(ticker);
+        let added = match self.config.add_ticker(&ticker, None, None, category) {
+            Ok(added) => added,
+            Err(e) => {
+                self.notice = Some(format!("Could not add ticker: {e}"));
+                return None;
+            }
+        };
+        let restored = self.config.unignore_ticker(&ticker);
+        self.assets = self.config.build_assets();
+        self.selected_ticker = Some(ticker.clone());
+        if !self.visible().iter().any(|a| a.ticker == ticker) {
+            // Clear filters that would hide the ticker the user just added.
+            self.category = None;
+            self.cash_app = CashAppFilterMode::All;
+            self.query.clear();
+        }
+        self.reconcile_selection();
+        self.persist_config();
+        if self
+            .notice
+            .as_deref()
+            .is_none_or(|n| !n.starts_with("Could not save"))
+        {
+            let verb = if added { "Added" } else { "Updated" };
+            let cash = if cash_app::lookup(&ticker).is_some() {
+                " · Cash App: Buyable (verified)"
+            } else {
+                ""
+            };
+            let hidden = if restored { " · unhidden" } else { "" };
+            let saved = if self.persistence_enabled() {
+                " · saved locally"
+            } else {
+                ""
+            };
+            self.notice = Some(format!("{verb} {ticker}{cash}{hidden}{saved}"));
+        }
+        Some(ticker)
+    }
+
+    /// Hide the selected ticker, or restore it when it is shown as hidden (`x`).
+    pub fn toggle_ignore_selected(&mut self) {
+        let Some(ticker) = self.selected_asset().map(|a| a.ticker.to_string()) else {
+            self.notice = Some("No ticker selected".to_string());
+            return;
+        };
+        if self.config.is_ignored(&ticker) {
+            self.config.unignore_ticker(&ticker);
+            self.notice = Some(format!("Restored {ticker}"));
+        } else {
+            if self.config.ignore_ticker(&ticker).is_err() {
+                self.notice = Some(format!("Could not hide {ticker}"));
+                return;
+            }
+            self.notice = Some(format!("Hidden {ticker} (press H to view ignored)"));
+        }
+        self.persist_config();
+        self.reconcile_selection();
+    }
+
+    /// Show or hide ignored tickers (`H`).
+    pub fn toggle_show_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        let n = self.config.ignored.len();
+        self.notice = Some(if self.show_hidden {
+            format!("Showing hidden tickers ({n} ignored; x restores the selected one)")
+        } else {
+            format!("Hidden tickers concealed ({n} ignored)")
+        });
+        self.reconcile_selection();
+    }
+
+    /// Cycle the sort field (`s`).
+    pub fn cycle_sort(&mut self) {
+        self.config.view.sort_by = self.config.view.sort_by.next();
+        self.notice = Some(format!(
+            "Sort: {} {}",
+            self.config.view.sort_by.label(),
+            if self.config.view.sort_desc {
+                "descending"
+            } else {
+                "ascending"
+            }
+        ));
+        self.reconcile_selection();
+        self.persist_config();
+    }
+
+    /// Flip ascending/descending (`S`).
+    pub fn flip_sort_direction(&mut self) {
+        self.config.view.sort_desc = !self.config.view.sort_desc;
+        self.notice = Some(format!(
+            "Sort: {} {}",
+            self.config.view.sort_by.label(),
+            if self.config.view.sort_desc {
+                "descending"
+            } else {
+                "ascending"
+            }
+        ));
+        self.reconcile_selection();
+        self.persist_config();
+    }
+
+    /// Show or hide the right-hand look-through pane (`L`).
+    pub fn toggle_lookthrough(&mut self) {
+        self.config.view.show_lookthrough = !self.config.view.show_lookthrough;
+        self.notice = Some(
+            if self.config.view.show_lookthrough {
+                "Look-through pane shown"
+            } else {
+                "Look-through pane hidden (chart uses full width)"
+            }
+            .to_string(),
+        );
+        self.persist_config();
+    }
+
+    fn handle_add_key(&mut self, key: Key) {
+        match key {
+            Key::Enter => {
+                self.submit_add();
+            }
+            Key::Esc => {
+                self.adding = false;
+                self.add_input.clear();
+                self.notice = Some("Add cancelled".to_string());
+            }
+            Key::Backspace => {
+                self.add_input.pop();
+            }
+            Key::Char(c) if !c.is_control() => self.add_input.push(c),
+            _ => {}
         }
     }
 
@@ -228,7 +528,12 @@ impl App {
     }
 
     pub fn visible(&self) -> Vec<&Asset> {
-        filter_assets(&self.assets, self.category, self.cash_app, &self.query)
+        let mut rows = filter_assets(&self.assets, self.category, self.cash_app, &self.query);
+        if !self.show_hidden {
+            rows.retain(|a| !self.config.is_ignored(a.ticker));
+        }
+        self.sort_visible(&mut rows);
+        rows
     }
 
     pub fn selected_index(&self) -> usize {
@@ -804,6 +1109,10 @@ impl App {
 
     /// Handle one key press.
     pub fn handle_key(&mut self, key: Key) {
+        if self.adding {
+            self.handle_add_key(key);
+            return;
+        }
         if self.searching {
             self.handle_search_key(key);
             return;
@@ -827,8 +1136,12 @@ impl App {
             Key::Char('k') | Key::Up => self.select_prev(),
             Key::Char('l') | Key::Right => self.cursor_right(1),
             Key::Char('h') | Key::Left => self.cursor_left(1),
-            Key::Char('L') => self.cursor_right(4),
-            Key::Char('H') => self.cursor_left(4),
+            Key::Char('L') => self.toggle_lookthrough(),
+            Key::Char('H') => self.toggle_show_hidden(),
+            Key::Char('a') => self.start_add(),
+            Key::Char('x') => self.toggle_ignore_selected(),
+            Key::Char('s') => self.cycle_sort(),
+            Key::Char('S') => self.flip_sort_direction(),
             Key::Home => self.cursor = Some(0),
             Key::End => self.cursor = None,
             Key::Esc if !self.query.is_empty() => {
@@ -853,6 +1166,23 @@ impl App {
             _ => {}
         }
         self.reconcile_selection();
+    }
+}
+
+/// Parse a saved Cash App filter name (`all`, `buyable`, `likely`).
+pub fn parse_cash_app_filter(value: &str) -> Option<CashAppFilterMode> {
+    match value
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-")
+        .as_str()
+    {
+        "all" => Some(CashAppFilterMode::All),
+        "buyable" | "buyable-only" => Some(CashAppFilterMode::BuyableOnly),
+        "likely" | "buyable-likely" | "buyable-+-likely" | "buyable+likely" => {
+            Some(CashAppFilterMode::BuyableAndLikely)
+        }
+        _ => None,
     }
 }
 
@@ -906,9 +1236,10 @@ mod tests {
         assert_eq!(app.cursor_index(), 0);
         app.handle_key(Key::Left);
         assert_eq!(app.cursor_index(), 0);
-        press(&mut app, "L");
+        // H and L now toggle hidden tickers and the look-through pane.
+        press(&mut app, "llll");
         assert_eq!(app.cursor_index(), 4);
-        press(&mut app, "H");
+        press(&mut app, "hhhh");
         assert_eq!(app.cursor_index(), 0);
         app.handle_key(Key::End);
         assert_eq!(app.cursor_index(), 52);
@@ -1319,5 +1650,177 @@ category = "Tech"
         assert!(missing.contains(&"TLT".to_string()));
         assert!(!missing.contains(&"XOM".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use crate::models::CashAppStatus;
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(Key::Char(c));
+        }
+    }
+
+    fn visible_tickers(app: &App) -> Vec<&'static str> {
+        app.visible().iter().map(|a| a.ticker).collect()
+    }
+
+    #[test]
+    fn a_adds_ticker_with_cash_app_lookup_and_persists_locally() {
+        let dir = crate::config::tests::temp_dir("tui-add");
+        let path = dir.join("tulip-trader").join("config.toml");
+        let mut app = App::new();
+        app.attach_config(Config::default(), Some(path.clone()));
+        press_keys(&mut app, "a");
+        assert!(app.adding);
+        type_text(&mut app, "nvda,Tech");
+        // Letters typed into the prompt do not trigger other commands.
+        assert!(!app.should_quit);
+        app.handle_key(Key::Enter);
+        assert!(!app.adding);
+        assert_eq!(app.selected_asset().map(|a| a.ticker), Some("NVDA"));
+        let nvda = app.assets.iter().find(|a| a.ticker == "NVDA").unwrap();
+        assert_eq!(nvda.category, Category::Custom("Tech"));
+        assert_eq!(nvda.cash_app, CashAppStatus::ConfirmedBuyable);
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("Cash App: Buyable (verified)")
+        );
+        let (cfg, found) = Config::load(&path).unwrap();
+        assert!(found);
+        assert!(cfg.watchlist.iter().any(|e| e.ticker == "NVDA"));
+        // Built-ins were kept alongside the new ticker.
+        assert_eq!(cfg.watchlist.len(), 14);
+
+        // Esc cancels without adding.
+        press_keys(&mut app, "a");
+        type_text(&mut app, "ZZZQ");
+        app.handle_key(Key::Esc);
+        assert!(!app.adding);
+        assert!(!app.assets.iter().any(|a| a.ticker == "ZZZQ"));
+    }
+
+    #[test]
+    fn add_without_persistence_does_not_write_files() {
+        let mut app = App::new();
+        assert!(!app.persistence_enabled());
+        press_keys(&mut app, "a");
+        type_text(&mut app, "msft");
+        app.handle_key(Key::Enter);
+        assert!(app.assets.iter().any(|a| a.ticker == "MSFT"));
+        assert_eq!(app.selected_asset().map(|a| a.ticker), Some("MSFT"));
+    }
+
+    #[test]
+    fn x_hides_and_restores_and_h_shows_hidden_tickers() {
+        let dir = crate::config::tests::temp_dir("tui-hide");
+        let path = dir.join("config.toml");
+        let mut app = App::new();
+        app.attach_config(Config::default(), Some(path.clone()));
+        // Select USO (4th row).
+        press_keys(&mut app, "jjj");
+        assert_eq!(app.selected_asset().map(|a| a.ticker), Some("USO"));
+        press_keys(&mut app, "x");
+        assert!(!visible_tickers(&app).contains(&"USO"));
+        assert_eq!(visible_tickers(&app).len(), 12);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Hidden USO (press H to view ignored)")
+        );
+        let (cfg, _) = Config::load(&path).unwrap();
+        assert_eq!(cfg.ignored, vec!["USO".to_string()]);
+
+        press_keys(&mut app, "H");
+        assert!(app.show_hidden());
+        assert!(visible_tickers(&app).contains(&"USO"));
+        assert_eq!(visible_tickers(&app).len(), 13);
+        // Move selection to the hidden USO and restore it with x.
+        while app.selected_asset().map(|a| a.ticker) != Some("USO") {
+            app.select_next();
+        }
+        press_keys(&mut app, "x");
+        assert!(!app.is_ignored("USO"));
+        let (cfg, _) = Config::load(&path).unwrap();
+        assert!(cfg.ignored.is_empty());
+    }
+
+    #[test]
+    fn s_cycles_sort_and_shift_s_flips_direction_and_persists() {
+        let dir = crate::config::tests::temp_dir("tui-sort");
+        let path = dir.join("config.toml");
+        let mut app = App::new();
+        app.attach_config(Config::default(), Some(path.clone()));
+        let original = visible_tickers(&app);
+        press_keys(&mut app, "s");
+        assert_eq!(app.sort_field(), SortField::Ticker);
+        let mut sorted = original.clone();
+        sorted.sort();
+        assert_eq!(visible_tickers(&app), sorted);
+        press_keys(&mut app, "S");
+        assert!(app.sort_desc());
+        sorted.reverse();
+        assert_eq!(visible_tickers(&app), sorted);
+        press_keys(&mut app, "s");
+        assert_eq!(app.sort_field(), SortField::Price);
+        let prices: Vec<f64> = app
+            .visible()
+            .iter()
+            .map(|a| app.display_value(a).0)
+            .collect();
+        assert!(prices.windows(2).all(|w| w[0] >= w[1]), "{prices:?}");
+        press_keys(&mut app, "s");
+        assert_eq!(app.sort_field(), SortField::Change1d);
+        press_keys(&mut app, "s");
+        assert_eq!(app.sort_field(), SortField::Default);
+        let (cfg, _) = Config::load(&path).unwrap();
+        assert_eq!(cfg.view.sort_by, SortField::Default);
+        assert!(cfg.view.sort_desc);
+    }
+
+    #[test]
+    fn shift_l_toggles_lookthrough_pane_and_persists() {
+        let dir = crate::config::tests::temp_dir("tui-pane");
+        let path = dir.join("config.toml");
+        let mut app = App::new();
+        app.attach_config(Config::default(), Some(path.clone()));
+        assert!(app.show_lookthrough());
+        press_keys(&mut app, "L");
+        assert!(!app.show_lookthrough());
+        let (cfg, _) = Config::load(&path).unwrap();
+        assert!(!cfg.view.show_lookthrough);
+        press_keys(&mut app, "L");
+        assert!(app.show_lookthrough());
+    }
+
+    #[test]
+    fn saved_view_defaults_apply_unless_cli_overrides() {
+        let mut cfg = Config::default();
+        cfg.view.default_category = Some("india".into());
+        cfg.view.default_cash_app_filter = Some("likely".into());
+        let mut app = App::new();
+        app.attach_config(cfg.clone(), None);
+        app.apply_view_defaults(false, false);
+        assert_eq!(app.category, Some(Category::India));
+        assert_eq!(app.cash_app, CashAppFilterMode::BuyableAndLikely);
+        let mut app = App::new();
+        app.attach_config(cfg, None);
+        app.apply_view_defaults(true, true);
+        assert_eq!(app.category, None);
+        assert_eq!(app.cash_app, CashAppFilterMode::All);
+    }
+
+    #[test]
+    fn custom_only_config_starts_with_empty_watchlist_and_a_adds_to_it() {
+        let mut cfg = Config::default();
+        cfg.set_custom_only();
+        let mut app = App::new();
+        app.attach_config(cfg, None);
+        assert!(app.assets.is_empty());
+        assert!(app.visible().is_empty());
+        press_keys(&mut app, "a");
+        type_text(&mut app, "AAPL");
+        app.handle_key(Key::Enter);
+        assert_eq!(visible_tickers(&app), vec!["AAPL"]);
     }
 }

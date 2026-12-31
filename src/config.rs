@@ -163,6 +163,76 @@ pub fn normalize_ticker(ticker: &str) -> String {
     ticker.trim().to_ascii_uppercase()
 }
 
+/// Field used to sort the watchlist.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortField {
+    /// Watchlist order as configured.
+    #[default]
+    Default,
+    Ticker,
+    Price,
+    /// One-day percent change.
+    Change1d,
+}
+
+impl SortField {
+    /// Next field in the `s` cycle: Default -> Ticker -> Price -> Change1d -> Default.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Ticker,
+            Self::Ticker => Self::Price,
+            Self::Price => Self::Change1d,
+            Self::Change1d => Self::Default,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Ticker => "Ticker",
+            Self::Price => "Price",
+            Self::Change1d => "1D %",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Saved view preferences (`[view]` in config.toml).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewConfig {
+    pub sort_by: SortField,
+    pub sort_desc: bool,
+    /// Show the right-hand ETF look-through / details pane.
+    #[serde(default = "default_true")]
+    pub show_lookthrough: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_cash_app_filter: Option<String>,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            sort_by: SortField::Default,
+            sort_desc: false,
+            show_lookthrough: true,
+            default_category: None,
+            default_cash_app_filter: None,
+        }
+    }
+}
+
+impl ViewConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The full user configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -177,6 +247,24 @@ pub struct Config {
     pub sec_user_agent: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watchlist: Vec<WatchlistEntry>,
+    /// Tickers the user hid from the watchlist (uppercase, deduplicated).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
+    /// When `Some(false)`, an empty watchlist stays empty instead of showing
+    /// the 13 built-in example assets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_default_watchlist: Option<bool>,
+    /// Saved view preferences.
+    #[serde(skip_serializing_if = "ViewConfig::is_default")]
+    pub view: ViewConfig,
+}
+
+/// True when `ticker` is a syntactically valid symbol.
+pub fn valid_ticker(ticker: &str) -> bool {
+    let t = normalize_ticker(ticker);
+    !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '^'))
 }
 
 /// Errors while reading or writing configuration.
@@ -224,14 +312,31 @@ pub const STARTER_CONFIG: &str = r#"# Tulip Trader configuration.
 
 # Bring-your-own API keys. Environment variables FINNHUB_API_KEY,
 # MASSIVE_API_KEY, and FRED_API_KEY always take precedence over these values.
-# Keep this file private (chmod 600) if you store keys here.
+# This file stays on your device only. Tulip Trader writes it with 0600
+# permissions (owner read/write) and its directory with 0700.
 [api_keys]
 # finnhub = ""
 # massive = ""
 # fred = ""
 
+# Ignored tickers are hidden from the watchlist (press x in the TUI to hide or
+# unhide the selected ticker, H to show hidden tickers).
+# ignored = ["USO"]
+
+# Set to false to keep an empty watchlist empty instead of showing the
+# built-in 13 example assets (--custom-only sets this).
+# use_default_watchlist = true
+
+# Saved view preferences (changed in the TUI with s / S and L).
+# [view]
+# sort_by = "Default"        # Default | Ticker | Price | Change1d
+# sort_desc = false
+# show_lookthrough = true   # false gives the chart the full width
+# default_category = "oil"
+# default_cash_app_filter = "buyable"
+
 # Watchlist. With no [[watchlist]] entries, the built-in 13 example assets are
-# shown. Add entries with: tulip-trader --add AAPL --name "Apple" --type stock
+# shown (unless use_default_watchlist = false). Add entries with: tulip-trader --add AAPL --name "Apple" --type stock
 #
 # ticker            required
 # name              optional display name
@@ -258,6 +363,7 @@ impl Config {
                     entry.ticker = normalize_ticker(&entry.ticker);
                 }
                 cfg.watchlist.retain(|e| !e.ticker.is_empty());
+                cfg.normalize_ignored();
                 Ok((cfg, true))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((Self::default(), false)),
@@ -270,17 +376,63 @@ impl Config {
         toml::to_string_pretty(self).unwrap_or_default()
     }
 
-    /// Write the config, creating parent directories. New files are private (0600).
+    /// Write the config, creating parent directories. On Unix the file is
+    /// always private (0600) and a `tulip-trader` config directory is 0700.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| ConfigError::Io(parent.to_path_buf(), e))?;
+            restrict_dir_permissions(parent);
         }
-        let existed = path.exists();
-        fs::write(path, self.to_toml()).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
-        if !existed {
-            restrict_permissions(path);
+        write_private(path, &self.to_toml())
+    }
+
+    /// Whether the built-in example watchlist is used when `watchlist` is empty.
+    pub fn uses_default_watchlist(&self) -> bool {
+        self.watchlist.is_empty() && self.use_default_watchlist != Some(false)
+    }
+
+    /// Uppercase, drop blanks, and deduplicate the ignored list.
+    pub fn normalize_ignored(&mut self) {
+        let mut seen = Vec::new();
+        for t in &self.ignored {
+            let t = normalize_ticker(t);
+            if !t.is_empty() && !seen.contains(&t) {
+                seen.push(t);
+            }
         }
-        Ok(())
+        self.ignored = seen;
+    }
+
+    pub fn is_ignored(&self, ticker: &str) -> bool {
+        let t = normalize_ticker(ticker);
+        self.ignored.contains(&t)
+    }
+
+    /// Hide a ticker. Returns true when it was newly ignored.
+    pub fn ignore_ticker(&mut self, ticker: &str) -> Result<bool, ConfigError> {
+        let t = normalize_ticker(ticker);
+        if !valid_ticker(&t) {
+            return Err(ConfigError::Invalid(format!("invalid ticker: {t:?}")));
+        }
+        self.normalize_ignored();
+        if self.ignored.contains(&t) {
+            return Ok(false);
+        }
+        self.ignored.push(t);
+        Ok(true)
+    }
+
+    /// Unhide a ticker. Returns true when it was ignored before.
+    pub fn unignore_ticker(&mut self, ticker: &str) -> bool {
+        let t = normalize_ticker(ticker);
+        let before = self.ignored.len();
+        self.ignored.retain(|x| normalize_ticker(x) != t);
+        self.ignored.len() != before
+    }
+
+    /// Stop falling back to the built-in example watchlist.
+    pub fn set_custom_only(&mut self) {
+        self.use_default_watchlist = Some(false);
     }
 
     /// Cache path: `cache_path` from the config, else the XDG default.
@@ -323,7 +475,7 @@ impl Config {
     /// Watchlist entries as currently configured, or the built-in 13 assets
     /// expressed as entries when the watchlist is empty.
     pub fn effective_entries(&self) -> Vec<WatchlistEntry> {
-        if self.watchlist.is_empty() {
+        if self.uses_default_watchlist() {
             builtin_entries()
         } else {
             self.watchlist.clone()
@@ -341,17 +493,13 @@ impl Config {
         category: Option<&str>,
     ) -> Result<bool, ConfigError> {
         let ticker = normalize_ticker(ticker);
-        if ticker.is_empty()
-            || !ticker
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '^'))
-        {
+        if !valid_ticker(&ticker) {
             return Err(ConfigError::Invalid(format!("invalid ticker: {ticker:?}")));
         }
         if let Some(t) = asset_type {
             parse_asset_type(t)?;
         }
-        if self.watchlist.is_empty() {
+        if self.uses_default_watchlist() {
             self.watchlist = builtin_entries();
         }
         let added;
@@ -377,21 +525,31 @@ impl Config {
         Ok(added)
     }
 
-    /// Remove a ticker. Returns true when it was present.
+    /// Remove a ticker. Returns true when it was present. Removing the last
+    /// entry sets `use_default_watchlist = false` so the built-in defaults do
+    /// not reappear.
     pub fn remove_ticker(&mut self, ticker: &str) -> bool {
         let ticker = normalize_ticker(ticker);
-        if self.watchlist.is_empty() {
+        if self.uses_default_watchlist() {
             self.watchlist = builtin_entries();
         }
         let before = self.watchlist.len();
         self.watchlist.retain(|e| e.ticker != ticker);
-        self.watchlist.len() != before
+        let removed = self.watchlist.len() != before;
+        if removed && self.watchlist.is_empty() {
+            self.use_default_watchlist = Some(false);
+        }
+        removed
     }
 
     /// Build the watchlist assets for this config.
     pub fn build_assets(&self) -> Vec<Asset> {
         if self.watchlist.is_empty() {
-            return example_assets();
+            return if self.uses_default_watchlist() {
+                example_assets()
+            } else {
+                Vec::new()
+            };
         }
         let builtin = example_assets();
         self.watchlist
@@ -415,7 +573,30 @@ pub fn init_config(path: &Path, force: bool) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| ConfigError::Io(parent.to_path_buf(), e))?;
     }
-    fs::write(path, STARTER_CONFIG).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
+    write_private(path, STARTER_CONFIG)?;
+    if let Some(parent) = path.parent() {
+        restrict_dir_permissions(parent);
+    }
+    Ok(())
+}
+
+/// Write a file readable and writable only by its owner (0600 on Unix).
+/// The file is created with 0600 so its contents are never briefly readable
+/// by other users.
+fn write_private(path: &Path, contents: &str) -> Result<(), ConfigError> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
     restrict_permissions(path);
     Ok(())
 }
@@ -428,6 +609,20 @@ fn restrict_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &Path) {}
+
+/// Make the config directory private (0700), but only when it is Tulip
+/// Trader's own `tulip-trader` directory, so a custom `--config` path never
+/// changes permissions on a shared directory such as the home directory.
+#[cfg(unix)]
+fn restrict_dir_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if dir.file_name().is_some_and(|n| n == "tulip-trader") {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_dir: &Path) {}
 
 fn category_key(category: Category) -> &'static str {
     match category {
@@ -721,5 +916,90 @@ pub(crate) mod tests {
         assert_eq!(assets[2].name, "Energy Select Sector");
         assert!(!assets[2].history.is_empty());
         assert_eq!(assets[2].cash_app, CashAppStatus::ConfirmedBuyable);
+    }
+
+    #[test]
+    fn saved_config_is_private_and_config_dir_is_0700() {
+        let dir = temp_dir("perms");
+        let path = dir.join("tulip-trader").join("config.toml");
+        let mut cfg = Config::default();
+        cfg.ignore_ticker("uso").unwrap();
+        cfg.save(&path).unwrap();
+        // Saving again over an existing, loosened file restores 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        cfg.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
+        let (loaded, _) = Config::load(&path).unwrap();
+        assert_eq!(loaded.ignored, vec!["USO".to_string()]);
+    }
+
+    #[test]
+    fn ignored_list_is_normalized_and_roundtrips() {
+        let cfg: Config =
+            toml::from_str("ignored = [\" uso \", \"USO\", \"gld\", \"\"]\n").unwrap();
+        let dir = temp_dir("ignored");
+        let path = dir.join("config.toml");
+        let mut cfg = cfg;
+        cfg.normalize_ignored();
+        assert_eq!(cfg.ignored, vec!["USO".to_string(), "GLD".to_string()]);
+        assert!(cfg.is_ignored("uso"));
+        assert!(!cfg.ignore_ticker("GLD").unwrap());
+        assert!(cfg.ignore_ticker("bad ticker").is_err());
+        assert!(cfg.unignore_ticker("uso"));
+        assert!(!cfg.unignore_ticker("uso"));
+        cfg.save(&path).unwrap();
+        let (loaded, _) = Config::load(&path).unwrap();
+        assert_eq!(loaded.ignored, vec!["GLD".to_string()]);
+    }
+
+    #[test]
+    fn custom_only_keeps_empty_watchlist_empty() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.build_assets().len(), 13);
+        // Remove every built-in ticker; the last removal disables defaults.
+        for entry in builtin_entries() {
+            assert!(cfg.remove_ticker(&entry.ticker));
+        }
+        assert!(cfg.watchlist.is_empty());
+        assert_eq!(cfg.use_default_watchlist, Some(false));
+        assert!(cfg.build_assets().is_empty());
+        let text = cfg.to_toml();
+        let again: Config = toml::from_str(&text).unwrap();
+        assert!(again.build_assets().is_empty());
+        // Adding in custom-only mode does not bring the defaults back.
+        let mut again = again;
+        assert!(again.add_ticker("NVDA", None, None, Some("Tech")).unwrap());
+        let tickers: Vec<_> = again.build_assets().iter().map(|a| a.ticker).collect();
+        assert_eq!(tickers, vec!["NVDA"]);
+    }
+
+    #[test]
+    fn old_config_files_without_new_fields_still_load() {
+        let cfg: Config =
+            toml::from_str("poll_secs = 45\n\n[[watchlist]]\nticker = \"XLE\"\n").unwrap();
+        assert!(cfg.ignored.is_empty());
+        assert_eq!(cfg.use_default_watchlist, None);
+        assert_eq!(cfg.view, ViewConfig::default());
+        assert!(cfg.view.show_lookthrough);
+        let cfg: Config = toml::from_str(
+            "[view]\nsort_by = \"Price\"\nsort_desc = true\nshow_lookthrough = false\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.view.sort_by, SortField::Price);
+        assert!(cfg.view.sort_desc);
+        assert!(!cfg.view.show_lookthrough);
+        // Defaults are not written back out.
+        assert!(!Config::default().to_toml().contains("[view]"));
     }
 }

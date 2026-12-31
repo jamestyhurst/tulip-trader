@@ -40,12 +40,17 @@ cargo run -- --holdings XLE --refresh-holdings   # Refetch from SEC EDGAR
 | `m` | Toggle macro CPI overlay |
 | `/` | Search |
 | `[` / `]` | Scroll ETF holdings up / down |
+| `a` | Add a ticker (`NVDA` or `NVDA,Tech`); saved to local `config.toml` |
+| `x` | Hide the selected ticker, or restore it while hidden tickers are shown |
+| `H` | Show or hide hidden (ignored) tickers, marked `[HIDDEN]` |
+| `s` / `S` | Cycle sort (Default, Ticker, Price, 1D %) / flip ascending and descending |
+| `L` | Show or hide the ETF look-through pane (hiding it widens the chart) |
 | `r` | Refresh now (also refetches the selected ETF's N-PORT holdings) |
 | `q` | Quit |
 
 ## Configuration and cache
 
-The config file lives at `$XDG_CONFIG_HOME/tulip-trader/config.toml` (or `~/.config/tulip-trader/config.toml`). Use `--config PATH` or `TULIP_CONFIG` to point somewhere else. It can set `poll_secs`, `cache_path`, `[api_keys]` (`finnhub`, `massive`, `fred`), and `[[watchlist]]` entries (`ticker`, `name`, `asset_type`, `category`, `cash_app_override`). Environment variables always override API keys in the file. If the watchlist is empty, the built-in 13 assets are used. Tickers from the verified Cash App dataset show as Buyable automatically, and custom category names appear in the category cycle.
+The config file lives at `$XDG_CONFIG_HOME/tulip-trader/config.toml` (or `~/.config/tulip-trader/config.toml`). Use `--config PATH` or `TULIP_CONFIG` to point somewhere else. It can set `poll_secs`, `cache_path`, `[api_keys]` (`finnhub`, `massive`, `fred`), and `[[watchlist]]` entries (`ticker`, `name`, `asset_type`, `category`, `cash_app_override`). Environment variables always override API keys in the file. If the watchlist is empty, the built-in 13 assets are used, unless `use_default_watchlist = false` (set by `--custom-only`, or automatically when `--remove` removes the last ticker). `ignored` lists hidden tickers, and `[view]` stores `sort_by` (`Default`, `Ticker`, `Price`, `Change1d`), `sort_desc`, `show_lookthrough`, `default_category`, and `default_cash_app_filter`. Changes made in the TUI are saved to this file immediately. Tickers from the verified Cash App dataset show as Buyable automatically, and custom category names appear in the category cycle.
 
 The SQLite cache (compiled into the binary) defaults to `$XDG_CACHE_HOME/tulip-trader/cache.db` (or `~/.cache/tulip-trader/cache.db`). On startup, previously fetched quotes, the 10-year Treasury history, and CPI are restored and marked `CACHE` in the `Src` column until a fresh poll marks them `LIVE`. Cache write failures only produce a warning.
 
@@ -56,7 +61,17 @@ tulip-trader --remove AAPL                 # Remove a ticker from the config wat
 tulip-trader --config-path                 # Print the resolved config and cache paths
 tulip-trader --cache-stats                 # Show cache path, size, and row counts
 tulip-trader --no-cache                    # Run without reading or writing the cache
+tulip-trader --ignore USO                  # Hide a ticker from the watchlist
+tulip-trader --unignore USO                # Show a hidden ticker again
+tulip-trader --list-ignored                # Print hidden tickers
+tulip-trader --custom-only                 # Keep an empty watchlist empty (no built-in examples)
 ```
+
+## Privacy & Local-First Storage
+
+Tulip Trader is local-first. Your watchlist, hidden tickers, view preferences, optional API keys, and the SQLite cache stay on your device: `~/.config/tulip-trader/config.toml` (written with `0600` permissions, in a `0700` directory on Unix) and `~/.cache/tulip-trader/cache.db`.
+
+There is no telemetry, no analytics, and no Tulip Trader server. Outbound requests go only to the market-data providers you enable (U.S. Treasury, SEC EDGAR, and Finnhub, Massive, or FRED when you supply keys), and `--offline` makes no network calls at all.
 
 ## Market data
 
