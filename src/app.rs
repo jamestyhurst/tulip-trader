@@ -1,8 +1,9 @@
 //! Application state machine and key handling, testable without a terminal.
 
-use crate::filters::{filter_assets, next_category};
+use crate::filters::filter_assets;
 use std::collections::BTreeMap;
 
+use crate::cache::{CPI_INDEX_SERIES, Cache, provider_from_name};
 use crate::models::{Asset, CashAppFilterMode, Category, Date, MacroPoint, PricePoint};
 use crate::providers::fred::index_to_yoy;
 use crate::providers::{ProviderKind, ProviderUpdate};
@@ -13,6 +14,8 @@ use crate::stream::{ProviderConfig, StreamEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowSource {
     Example,
+    /// Restored from the local SQLite cache; not yet refreshed this session.
+    Cached(ProviderKind),
     Live(ProviderKind),
 }
 
@@ -20,6 +23,7 @@ impl RowSource {
     pub const fn badge(self) -> &'static str {
         match self {
             Self::Example => "EX",
+            Self::Cached(_) => "CACHE",
             Self::Live(_) => "LIVE",
         }
     }
@@ -34,6 +38,15 @@ pub struct LiveQuote {
     pub source: ProviderKind,
     /// True when the value is a yield in percent (Treasury rows).
     pub is_yield: bool,
+    /// Whether the quote is fresh this session or restored from the cache.
+    pub origin: QuoteOrigin,
+}
+
+/// Origin of a merged quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteOrigin {
+    Live,
+    Cached,
 }
 
 /// Live-stream status shown in the status bar.
@@ -96,15 +109,23 @@ pub struct App {
     /// Index into the selected asset's history for the inspection cursor.
     cursor: Option<usize>,
     /// Remembered ticker so selection survives filter changes when possible.
-    selected_ticker: Option<&'static str>,
+    selected_ticker: Option<String>,
     pub stream: StreamStatus,
-    live_quotes: BTreeMap<&'static str, LiveQuote>,
+    live_quotes: BTreeMap<String, LiveQuote>,
     /// Live daily 10Y yield history (owned, unlike the static example data).
     treasury_10y: Vec<PricePoint>,
     /// Live monthly CPI YoY from FRED, when available.
     cpi_live: Vec<MacroPoint>,
+    /// Cached or live daily closes per ticker (used for rows without example history).
+    cached_history: BTreeMap<String, Vec<PricePoint>>,
     /// Set by the r key; the main loop asks the worker to poll immediately.
     refresh_requested: bool,
+    /// True when the CPI series came from the cache rather than a fresh poll.
+    cpi_cached: bool,
+    /// Non-fatal cache warning (shown in the status bar).
+    pub cache_warning: Option<String>,
+    /// Whether a cache is attached.
+    cache_enabled: bool,
 }
 
 impl Default for App {
@@ -125,13 +146,35 @@ impl App {
             should_quit: false,
             selected: 0,
             cursor: None,
-            selected_ticker: Some("XLE"),
+            selected_ticker: Some("XLE".to_string()),
             stream: StreamStatus::default(),
             live_quotes: BTreeMap::new(),
             treasury_10y: Vec::new(),
             cpi_live: Vec::new(),
+            cached_history: BTreeMap::new(),
             refresh_requested: false,
+            cpi_cached: false,
+            cache_warning: None,
+            cache_enabled: false,
         }
+    }
+
+    /// Replace the watchlist (for example with entries from config.toml).
+    pub fn set_assets(&mut self, assets: Vec<Asset>) {
+        self.assets = assets;
+        self.reconcile_selection();
+    }
+
+    /// Categories shown in the filter bar: the four built-ins plus any custom
+    /// categories used by the watchlist, in order of first appearance.
+    pub fn categories(&self) -> Vec<Category> {
+        let mut out = Category::ALL.to_vec();
+        for asset in &self.assets {
+            if matches!(asset.category, Category::Custom(_)) && !out.contains(&asset.category) {
+                out.push(asset.category);
+            }
+        }
+        out
     }
 
     pub fn visible(&self) -> Vec<&Asset> {
@@ -176,7 +219,7 @@ impl App {
     }
 
     fn remember_selection(&mut self) {
-        self.selected_ticker = self.selected_asset().map(|a| a.ticker);
+        self.selected_ticker = self.selected_asset().map(|a| a.ticker.to_string());
     }
 
     /// Keep the previously selected ticker if it is still visible, else first row.
@@ -184,6 +227,7 @@ impl App {
         let visible = self.visible();
         self.selected = self
             .selected_ticker
+            .as_deref()
             .and_then(|t| visible.iter().position(|a| a.ticker == t))
             .unwrap_or(0);
         self.remember_selection();
@@ -207,7 +251,14 @@ impl App {
     }
 
     pub fn cycle_category(&mut self) {
-        self.category = next_category(self.category);
+        let cats = self.categories();
+        self.category = match self.category {
+            None => cats.first().copied(),
+            Some(current) => cats
+                .iter()
+                .position(|c| *c == current)
+                .and_then(|i| cats.get(i + 1).copied()),
+        };
         self.reconcile_selection();
     }
 
@@ -264,13 +315,14 @@ impl App {
                 continue;
             }
             self.live_quotes.insert(
-                asset.ticker,
+                asset.ticker.to_string(),
                 LiveQuote {
                     value: q.price,
                     change_pct: q.change_pct,
                     as_of: q.as_of,
                     source: kind,
                     is_yield,
+                    origin: QuoteOrigin::Live,
                 },
             );
         }
@@ -285,6 +337,7 @@ impl App {
             let yoy = index_to_yoy(&update.cpi_index);
             if !yoy.is_empty() {
                 self.cpi_live = yoy;
+                self.cpi_cached = false;
             }
         }
     }
@@ -296,7 +349,115 @@ impl App {
     pub fn row_source(&self, ticker: &str) -> RowSource {
         self.live_quotes
             .get(ticker)
-            .map_or(RowSource::Example, |q| RowSource::Live(q.source))
+            .map_or(RowSource::Example, |q| match q.origin {
+                QuoteOrigin::Live => RowSource::Live(q.source),
+                QuoteOrigin::Cached => RowSource::Cached(q.source),
+            })
+    }
+
+    /// True when any row or the CPI series is showing cached data.
+    pub fn has_cached_rows(&self) -> bool {
+        self.live_quotes
+            .values()
+            .any(|q| q.origin == QuoteOrigin::Cached)
+            || self.cpi_cached
+    }
+
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled
+    }
+
+    /// Restore previously fetched live data from the SQLite cache so rows show
+    /// values with a CACHE badge before the first fresh poll completes.
+    /// Returns the number of watchlist rows hydrated.
+    pub fn hydrate_from_cache(&mut self, cache: &Cache) -> usize {
+        self.cache_enabled = true;
+        let mut hydrated = 0;
+        let mut warnings = Vec::new();
+        for asset in &self.assets {
+            match cache.quote(asset.ticker) {
+                Ok(Some(q)) => {
+                    let Some(source) = provider_from_name(&q.provider) else {
+                        continue;
+                    };
+                    if q.is_yield && asset.ticker != "US10Y" {
+                        continue;
+                    }
+                    if self.live_quotes.contains_key(asset.ticker) {
+                        continue;
+                    }
+                    self.live_quotes.insert(
+                        asset.ticker.to_string(),
+                        LiveQuote {
+                            value: q.price,
+                            change_pct: q.change_1d_pct.unwrap_or(0.0),
+                            as_of: q.record_date,
+                            source,
+                            is_yield: q.is_yield,
+                            origin: QuoteOrigin::Cached,
+                        },
+                    );
+                    hydrated += 1;
+                }
+                Ok(None) => {}
+                Err(e) => warnings.push(e.to_string()),
+            }
+        }
+        for asset in &self.assets {
+            if asset.history.is_empty()
+                && let Ok(hist) = cache.history(asset.ticker)
+                && !hist.is_empty()
+            {
+                self.cached_history.insert(
+                    asset.ticker.to_string(),
+                    hist.into_iter()
+                        .map(|(date, close)| PricePoint { date, close })
+                        .collect(),
+                );
+            }
+        }
+        if self.assets.iter().any(|a| a.ticker == "US10Y") && self.treasury_10y.is_empty() {
+            match cache.history("US10Y") {
+                Ok(hist) => {
+                    self.treasury_10y = hist
+                        .into_iter()
+                        .map(|(date, close)| PricePoint { date, close })
+                        .collect();
+                }
+                Err(e) => warnings.push(e.to_string()),
+            }
+        }
+        if self.cpi_live.is_empty() {
+            match cache.macro_series(CPI_INDEX_SERIES) {
+                Ok(index) if !index.is_empty() => {
+                    let yoy = index_to_yoy(&index);
+                    if !yoy.is_empty() {
+                        self.cpi_live = yoy;
+                        self.cpi_cached = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => warnings.push(e.to_string()),
+            }
+        }
+        if let Some(w) = warnings.first() {
+            self.cache_warning = Some(w.clone());
+        }
+        hydrated
+    }
+
+    /// Persist a fresh provider update to the cache (non-fatal on failure).
+    pub fn persist_update(&mut self, cache: &mut Cache, update: &ProviderUpdate) {
+        self.cache_enabled = true;
+        match cache.store_update(update) {
+            Ok(_) => self.cache_warning = None,
+            Err(e) => self.cache_warning = Some(format!("cache write failed: {e}")),
+        }
+    }
+
+    /// CPI YoY series is cached (not freshly fetched this session).
+    pub fn cpi_is_cached(&self) -> bool {
+        self.cpi_cached
     }
 
     /// Displayed value and day change for a row (live if available).
@@ -325,7 +486,24 @@ impl App {
                 true,
             );
         }
+        if asset.history.is_empty()
+            && let Some(hist) = self.cached_history.get(asset.ticker)
+            && !hist.is_empty()
+        {
+            return (
+                hist.iter().map(|p| p.date).collect(),
+                hist.iter().map(|p| p.close).collect(),
+                false,
+            );
+        }
         let mut closes = asset.closes();
+        if closes.is_empty()
+            && let Some(q) = self.live_quotes.get(asset.ticker)
+        {
+            // Custom ticker with only a latest quote: show that single point.
+            let date = q.as_of.unwrap_or(Date::new(1970, 1, 1));
+            return (vec![date], vec![q.value], q.is_yield);
+        }
         if let Some(q) = self.live_quotes.get(asset.ticker)
             && !q.is_yield
             && let Some(last) = closes.last_mut()
@@ -352,6 +530,9 @@ impl App {
     pub fn stream_status_text(&self) -> String {
         let s = &self.stream;
         if s.offline {
+            if self.has_cached_rows() {
+                return "[STREAM: OFFLINE • showing CACHE (previously fetched data) • restart without --offline for live polling]".into();
+            }
             return "[STREAM: OFFLINE • example data only • restart without --offline for live polling]".into();
         }
         let mut live: Vec<&str> = Vec::new();
@@ -375,7 +556,15 @@ impl App {
             format!("LIVE ({})", live.join(" + "))
         };
         let last = s.last_update_et.as_deref().unwrap_or("--:--:--");
-        let mut text = format!("[STREAM: {state} • {}s poll • Last: {last} ET", s.poll_secs);
+        let cached = if self.has_cached_rows() {
+            " • showing CACHE"
+        } else {
+            ""
+        };
+        let mut text = format!(
+            "[STREAM: {state}{cached} • {}s poll • Last: {last} ET",
+            s.poll_secs
+        );
         if s.stock_provider.is_none() {
             text.push_str(" | Stocks: EXAMPLE (set FINNHUB_API_KEY or MASSIVE_API_KEY)");
         }
@@ -385,6 +574,9 @@ impl App {
         for (name, err) in &s.errors {
             text.push_str(&format!(" | {name}: {err}"));
         }
+        if let Some(w) = &self.cache_warning {
+            text.push_str(&format!(" | cache: {w}"));
+        }
         text.push(']');
         text
     }
@@ -392,7 +584,7 @@ impl App {
     /// Copy selection and cursor position from another app state (used to apply
     /// a demo screen's view on top of live stream data).
     pub fn restore_view_from(&mut self, other: &App) {
-        self.selected_ticker = other.selected_ticker;
+        self.selected_ticker = other.selected_ticker.clone();
         self.reconcile_selection();
         self.cursor = other.cursor;
     }
@@ -683,5 +875,145 @@ mod stream_tests {
         app.handle_key(Key::Char('r'));
         assert!(app.take_refresh_request());
         assert!(!app.take_refresh_request());
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::cache::Cache;
+    use crate::providers::Quote;
+
+    fn treasury_update() -> ProviderUpdate {
+        let mut u = ProviderUpdate::empty(ProviderKind::Treasury);
+        u.quotes.push(Quote {
+            ticker: "US10Y".into(),
+            price: 4.56,
+            change_pct: 0.22,
+            as_of: Some(Date::new(2026, 12, 30)),
+        });
+        u.treasury_10y_history = vec![
+            (Date::new(2026, 12, 29), 4.55),
+            (Date::new(2026, 12, 30), 4.56),
+        ];
+        u
+    }
+
+    #[test]
+    fn live_update_persists_and_next_startup_hydrates_with_cache_badge() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let mut first = App::new();
+        let update = treasury_update();
+        first.persist_update(&mut cache, &update);
+        first.apply_stream_event(StreamEvent::Updated {
+            update,
+            at_et: "10:00:00".into(),
+        });
+        assert_eq!(
+            first.row_source("US10Y"),
+            RowSource::Live(ProviderKind::Treasury)
+        );
+        assert!(first.cache_warning.is_none());
+
+        // Simulated restart: hydrate from the same cache before any poll.
+        let mut second = App::new();
+        assert_eq!(second.row_source("US10Y"), RowSource::Example);
+        assert_eq!(second.hydrate_from_cache(&cache), 1);
+        assert_eq!(
+            second.row_source("US10Y"),
+            RowSource::Cached(ProviderKind::Treasury)
+        );
+        assert_eq!(second.row_source("US10Y").badge(), "CACHE");
+        let us10y = second.assets.iter().find(|a| a.ticker == "US10Y").unwrap();
+        assert_eq!(second.display_value(us10y), (4.56, 0.22));
+        assert!(second.shows_yield("US10Y"));
+        assert_eq!(second.chart_history(us10y).1, vec![4.55, 4.56]);
+        assert!(second.stream_status_text().contains("showing CACHE") || second.stream.offline);
+
+        // A fresh poll upgrades CACHE to LIVE.
+        second.apply_stream_event(StreamEvent::Updated {
+            update: treasury_update(),
+            at_et: "10:00:30".into(),
+        });
+        assert_eq!(
+            second.row_source("US10Y"),
+            RowSource::Live(ProviderKind::Treasury)
+        );
+    }
+
+    #[test]
+    fn cached_cpi_is_marked_cached_until_refreshed() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let mut fred = ProviderUpdate::empty(ProviderKind::Fred);
+        fred.cpi_index = (0..30)
+            .map(|i| {
+                (
+                    Date::new(2024 + i / 12, (i % 12 + 1) as u8, 1),
+                    300.0 + f64::from(i),
+                )
+            })
+            .collect();
+        cache.store_update(&fred).unwrap();
+        let mut app = App::new();
+        app.hydrate_from_cache(&cache);
+        assert!(app.cpi_is_live());
+        assert!(app.cpi_is_cached());
+        app.apply_stream_event(StreamEvent::Updated {
+            update: fred,
+            at_et: "10:00:00".into(),
+        });
+        assert!(!app.cpi_is_cached());
+    }
+
+    #[test]
+    fn custom_ticker_uses_cached_history_and_quote() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let mut finnhub = ProviderUpdate::empty(ProviderKind::Finnhub);
+        finnhub.quotes.push(Quote {
+            ticker: "AAPL".into(),
+            price: 250.0,
+            change_pct: 1.0,
+            as_of: Some(Date::new(2026, 12, 30)),
+        });
+        cache.store_update(&finnhub).unwrap();
+        let cfg: crate::config::Config = toml::from_str(
+            r#"[[watchlist]]
+ticker = "AAPL"
+"#,
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.set_assets(cfg.build_assets());
+        assert_eq!(app.hydrate_from_cache(&cache), 1);
+        assert_eq!(
+            app.row_source("AAPL"),
+            RowSource::Cached(ProviderKind::Finnhub)
+        );
+        let aapl = &app.assets[0];
+        assert_eq!(app.chart_history(aapl).1, vec![250.0]);
+    }
+
+    #[test]
+    fn custom_categories_join_the_category_cycle() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"[[watchlist]]
+ticker = "XLE"
+
+[[watchlist]]
+ticker = "AAPL"
+category = "Tech"
+"#,
+        )
+        .unwrap();
+        let mut app = App::new();
+        app.set_assets(cfg.build_assets());
+        assert_eq!(app.categories().len(), 5);
+        for _ in 0..5 {
+            app.cycle_category();
+        }
+        assert_eq!(app.category, Some(Category::Custom("Tech")));
+        assert_eq!(app.visible().len(), 1);
+        app.cycle_category();
+        assert_eq!(app.category, None);
     }
 }

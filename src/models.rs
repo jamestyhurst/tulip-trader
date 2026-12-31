@@ -83,6 +83,8 @@ pub enum Category {
     LatinAmerica,
     India,
     Bonds,
+    /// A user-defined category name from config.toml.
+    Custom(&'static str),
 }
 
 impl Category {
@@ -94,6 +96,7 @@ impl Category {
             Self::LatinAmerica => "Latin America ETFs",
             Self::India => "India",
             Self::Bonds => "US Treasuries & Bonds",
+            Self::Custom(name) => name,
         }
     }
 }

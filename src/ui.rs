@@ -15,7 +15,7 @@ use crate::filters::{
     align_macro, change_vs_start, evenly_spaced_indices, nice_ticks, real_return_pct,
     rebase_to_100, series_stats, tick_target,
 };
-use crate::models::{Asset, AssetType, CashAppFilterMode, CashAppStatus, Category};
+use crate::models::{Asset, AssetType, CashAppFilterMode, CashAppStatus};
 
 pub const BG: Color = Color::Rgb(0x10, 0x13, 0x1c);
 pub const SURFACE: Color = Color::Rgb(0x17, 0x1c, 0x28);
@@ -140,11 +140,18 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let any_live = app
         .assets
         .iter()
-        .any(|a| app.row_source(a.ticker) != RowSource::Example);
+        .any(|a| matches!(app.row_source(a.ticker), RowSource::Live(_)));
+    let any_cached = app.has_cached_rows();
     let right_text = if app.stream.offline {
-        EXAMPLE_LABEL
+        if any_cached {
+            "[OFFLINE • CACHE rows are previously fetched data]"
+        } else {
+            EXAMPLE_LABEL
+        }
     } else if any_live {
-        "[LIVE rows marked LIVE • other rows are EXAMPLE DATA]"
+        "[LIVE rows marked LIVE • CACHE rows await refresh • others EXAMPLE]"
+    } else if any_cached {
+        "[CACHE rows are previously fetched data • waiting for live stream]"
     } else {
         "[EXAMPLE DATA • waiting for live stream]"
     };
@@ -205,7 +212,7 @@ fn draw_filters(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("Category ", Style::default().fg(MUTED).bold()),
         pill("All", app.category.is_none(), PINK),
     ];
-    for category in Category::ALL {
+    for category in app.categories() {
         cats.push(Span::raw("  "));
         cats.push(pill(category.label(), app.category == Some(category), PINK));
     }
@@ -287,6 +294,7 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App, visible: &[&Asset]) {
         let source = app.row_source(asset.ticker);
         let src_color = match source {
             RowSource::Live(_) => GREEN,
+            RowSource::Cached(_) => CYAN,
             RowSource::Example => MUTED,
         };
         Row::new(vec![
@@ -321,7 +329,7 @@ fn draw_table(frame: &mut Frame, area: Rect, app: &App, visible: &[&Asset]) {
         Constraint::Length(5),
         Constraint::Length(21),
         Constraint::Length(13),
-        Constraint::Length(4),
+        Constraint::Length(5),
         Constraint::Length(8),
         Constraint::Length(13),
         Constraint::Length(11),
@@ -368,6 +376,7 @@ struct ChartData {
     is_yield: bool,
     source: RowSource,
     cpi_live: bool,
+    cpi_cached: bool,
     daily_change: f64,
 }
 
@@ -391,6 +400,7 @@ impl ChartData {
             is_yield,
             source: app.row_source(asset.ticker),
             cpi_live: app.cpi_is_live(),
+            cpi_cached: app.cpi_is_cached(),
             daily_change: app.display_value(asset).1,
         }
     }
@@ -524,10 +534,10 @@ fn legend_line(data: &ChartData, asset: &Asset) -> Line<'static> {
         spans.push(Span::styled(
             format!("    [{}]", data.source.badge()),
             Style::default()
-                .fg(if data.source == RowSource::Example {
-                    ORANGE
-                } else {
-                    GREEN
+                .fg(match data.source {
+                    RowSource::Example => ORANGE,
+                    RowSource::Cached(_) => CYAN,
+                    RowSource::Live(_) => GREEN,
                 })
                 .bold(),
         ));
@@ -620,6 +630,13 @@ fn summary_lines(data: &ChartData) -> [Line<'static>; 2] {
                 (false, RowSource::Live(k)) => {
                     format!("{} closes, latest LIVE ({})", data.closes.len(), k.label())
                 }
+                (false, RowSource::Cached(k)) => {
+                    format!(
+                        "{} closes, latest CACHED ({})",
+                        data.closes.len(),
+                        k.label()
+                    )
+                }
                 (false, RowSource::Example) => {
                     format!("{} weekly closes, example data", data.closes.len())
                 }
@@ -668,7 +685,13 @@ fn cursor_line(data: &ChartData, cursor: usize) -> Line<'static> {
     spans.push(Span::styled(
         format!(
             "CPI YoY {cpi:.1}%{}",
-            if data.cpi_live { " (LIVE FRED)" } else { "" }
+            if data.cpi_cached {
+                " (CACHED FRED)"
+            } else if data.cpi_live {
+                " (LIVE FRED)"
+            } else {
+                ""
+            }
         ),
         Style::default().fg(ORANGE),
     ));
