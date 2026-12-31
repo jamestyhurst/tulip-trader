@@ -305,3 +305,81 @@ fn holdings_command_prints_cached_nport_rows_and_top_cap() {
     let out = sb.run(&["--holdings", "TLT", "--offline"]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn ignore_unignore_and_list_ignored_through_cli() {
+    let sb = Sandbox::new();
+    let out = sb.run(&["--ignore", "uso"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("Hid USO"), "{}", stdout(&out));
+    assert!(sb.run(&["--ignore", "GLD"]).status.success());
+    let listed = stdout(&sb.run(&["--list-ignored"]));
+    assert_eq!(listed.trim(), "USO\nGLD");
+
+    // Ignored tickers are hidden from --list.
+    let list = stdout(&sb.run(&["--list", "--offline"]));
+    assert!(!list.lines().any(|l| l.starts_with("USO")), "{list}");
+    assert!(!list.lines().any(|l| l.starts_with("GLD")), "{list}");
+    assert!(list.lines().any(|l| l.starts_with("XLE")), "{list}");
+
+    let out = sb.run(&["--unignore", "USO"]);
+    assert!(stdout(&out).contains("Unhid USO"), "{}", stdout(&out));
+    let listed = stdout(&sb.run(&["--list-ignored"]));
+    assert_eq!(listed.trim(), "GLD");
+    let list = stdout(&sb.run(&["--list", "--offline"]));
+    assert!(list.lines().any(|l| l.starts_with("USO")), "{list}");
+
+    let bad = sb.run(&["--ignore", "bad ticker"]);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn removing_last_ticker_keeps_watchlist_empty() {
+    let sb = Sandbox::new();
+    assert!(sb.run(&["--custom-only"]).status.success());
+    let cfg = std::fs::read_to_string(sb.config()).unwrap();
+    assert!(cfg.contains("use_default_watchlist = false"), "{cfg}");
+    let list = stdout(&sb.run(&["--list", "--offline"]));
+    assert!(!list.lines().any(|l| l.starts_with("XLE")), "{list}");
+
+    // Removing every built-in ticker also disables the defaults.
+    let sb = Sandbox::new();
+    for t in [
+        "XLE", "XOM", "CVX", "USO", "GLD", "EWZ", "ILF", "EWW", "INDA", "INDY", "SHY", "TLT",
+        "US10Y",
+    ] {
+        let out = sb.run(&["--remove", t]);
+        assert!(
+            out.status.success(),
+            "{t}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let cfg = std::fs::read_to_string(sb.config()).unwrap();
+    assert!(cfg.contains("use_default_watchlist = false"), "{cfg}");
+    let list = stdout(&sb.run(&["--list", "--offline"]));
+    assert!(!list.lines().any(|l| l.starts_with("XLE")), "{list}");
+    assert!(sb.run(&["--add", "AAPL"]).status.success());
+    let list = stdout(&sb.run(&["--list", "--offline"]));
+    assert!(list.lines().any(|l| l.starts_with("AAPL")), "{list}");
+    assert!(!list.lines().any(|l| l.starts_with("XLE")), "{list}");
+}
+
+#[cfg(unix)]
+#[test]
+fn config_writes_are_private_0600_and_dir_0700() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    assert!(sb.run(&["--ignore", "USO"]).status.success());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&sb.config()), 0o600);
+    assert_eq!(mode(sb.config().parent().unwrap()), 0o700);
+    // Loosen, rewrite, and confirm privacy is restored.
+    std::fs::set_permissions(sb.config(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(sb.run(&["--unignore", "USO"]).status.success());
+    assert_eq!(mode(&sb.config()), 0o600);
+}

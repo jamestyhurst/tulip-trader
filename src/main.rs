@@ -14,7 +14,7 @@ use tulip_trader::app::{App, Key};
 use tulip_trader::cache::{self, Cache};
 use tulip_trader::capture::{self, Screen};
 use tulip_trader::config::{self, Config, EnvVars};
-use tulip_trader::filters::{filter_assets, parse_category};
+use tulip_trader::filters::parse_category;
 use tulip_trader::models::{CashAppFilterMode, Category};
 use tulip_trader::providers::edgar::{
     self, EdgarClient, EdgarEndpoints, HoldingsEvent, fetch_fund_map, fetch_lookthrough,
@@ -72,6 +72,14 @@ SEC EDGAR N-PORT holdings (keyless):
 
 Keys: j/k asset, Left/Right inspect point, c Cash App, g category,
       m macro overlay, / search, r refresh now, q quit
+      a add ticker, x hide/restore ticker, H show hidden, s/S sort, L look-through pane
+
+Local watchlist customization (saved only to your config.toml):
+  --ignore TICKER            Hide a ticker from the watchlist
+  --unignore TICKER          Show a previously hidden ticker again
+  --list-ignored             Print hidden tickers
+  --custom-only              Keep an empty watchlist empty instead of showing
+                             the built-in example assets
 ";
 
 struct Options {
@@ -98,6 +106,12 @@ struct Options {
     holdings: Option<String>,
     top: Option<usize>,
     refresh_holdings: bool,
+    ignore: Option<String>,
+    unignore: Option<String>,
+    list_ignored: bool,
+    custom_only: bool,
+    cash_app_set: bool,
+    category_set: bool,
 }
 
 /// Loaded configuration and resolved paths.
@@ -173,6 +187,12 @@ fn parse_args() -> Result<Option<Options>, String> {
         holdings: None,
         top: None,
         refresh_holdings: false,
+        ignore: None,
+        unignore: None,
+        list_ignored: false,
+        custom_only: false,
+        cash_app_set: false,
+        category_set: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -192,6 +212,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 opts.poll_secs = Some(stream::clamp_poll_secs(secs));
             }
             "--cash-app" => {
+                opts.cash_app_set = true;
                 let mode = match args.peek().map(String::as_str) {
                     Some("likely") => {
                         args.next();
@@ -210,6 +231,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 opts.cash_app = mode;
             }
             "--category" => {
+                opts.category_set = true;
                 let value = args.next().ok_or("--category needs a value")?;
                 opts.category_name = Some(value);
             }
@@ -222,6 +244,12 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--name" => opts.name = Some(args.next().ok_or("--name needs a value")?),
             "--type" => opts.asset_type = Some(args.next().ok_or("--type needs a value")?),
             "--remove" => opts.remove = Some(args.next().ok_or("--remove needs a ticker")?),
+            "--ignore" => opts.ignore = Some(args.next().ok_or("--ignore needs a ticker")?),
+            "--unignore" => {
+                opts.unignore = Some(args.next().ok_or("--unignore needs a ticker")?);
+            }
+            "--list-ignored" => opts.list_ignored = true,
+            "--custom-only" => opts.custom_only = true,
             "--config-path" => opts.config_path = true,
             "--no-cache" => opts.no_cache = true,
             "--cache-stats" => opts.cache_stats = true,
@@ -255,6 +283,18 @@ fn parse_args() -> Result<Option<Options>, String> {
     Ok(Some(opts))
 }
 
+/// Build the app from local config: watchlist, ignored tickers, saved view,
+/// and the config path used to persist TUI customization.
+fn configured_app(opts: &Options, rt: &Runtime) -> App {
+    let mut app = App::new();
+    app.attach_config(rt.config.clone(), Some(rt.config_path.clone()));
+    app.category = opts.category;
+    app.cash_app = opts.cash_app;
+    app.query = opts.search.clone();
+    app.apply_view_defaults(opts.category_set, opts.cash_app_set);
+    app
+}
+
 fn stock_tickers(app: &App) -> Vec<String> {
     app.assets
         .iter()
@@ -264,8 +304,9 @@ fn stock_tickers(app: &App) -> Vec<String> {
 }
 
 fn print_list(opts: &Options, app: &App) {
-    let all = &app.assets;
-    let visible = filter_assets(all, opts.category, opts.cash_app, &opts.search);
+    // Applies category, Cash App, and search filters, hides ignored tickers,
+    // and uses the saved sort order.
+    let visible = app.visible();
     println!("Tulip Trader v0.1-rust-demo   {}", ui::EXAMPLE_LABEL);
     println!(
         "{:<7} {:<22} {:<6} {:<22} {:>11} {:>8}  {:<12} Verified",
@@ -326,15 +367,11 @@ fn drain_stream(app: &mut App, handle: &StreamHandle, mut cache: Option<&mut Cac
 }
 
 fn run_tui(opts: &Options, rt: &Runtime, mut cache: Option<Cache>) -> io::Result<()> {
-    let mut app = App::new();
-    app.set_assets(rt.config.build_assets());
+    let mut app = configured_app(opts, rt);
     if let Some(c) = &cache {
         app.hydrate_from_cache(c);
         app.hydrate_holdings_from_cache(c);
     }
-    app.category = opts.category;
-    app.cash_app = opts.cash_app;
-    app.query = opts.search.clone();
     let config = rt.providers();
     app.configure_stream(opts.offline, rt.poll_secs, &config);
     let handle =
@@ -572,8 +609,7 @@ fn dump_screenshots(
     mut cache: Option<Cache>,
 ) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let mut live = App::new();
-    live.set_assets(rt.config.build_assets());
+    let mut live = configured_app(opts, rt);
     if let Some(c) = &cache {
         live.hydrate_from_cache(c);
         live.hydrate_holdings_from_cache(c);
@@ -763,6 +799,59 @@ fn config_commands(opts: &Options, rt: &Runtime) -> Option<ExitCode> {
             }
         });
     }
+    if opts.ignore.is_some() || opts.unignore.is_some() || opts.custom_only || opts.list_ignored {
+        let mut cfg = rt.config.clone();
+        let mut changed = false;
+        if let Some(ticker) = &opts.ignore {
+            match cfg.ignore_ticker(ticker) {
+                Ok(added) => {
+                    changed = true;
+                    let t = config::normalize_ticker(ticker);
+                    println!(
+                        "{} {t}; {} ignored in {}",
+                        if added { "Hid" } else { "Already hiding" },
+                        cfg.ignored.len(),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return Some(ExitCode::FAILURE);
+                }
+            }
+        }
+        if let Some(ticker) = &opts.unignore {
+            let t = config::normalize_ticker(ticker);
+            if cfg.unignore_ticker(&t) {
+                changed = true;
+                println!("Unhid {t} in {}", path.display());
+            } else {
+                println!("{t} was not ignored in {}", path.display());
+            }
+        }
+        if opts.custom_only {
+            cfg.set_custom_only();
+            changed = true;
+            println!(
+                "Custom-only watchlist enabled in {} (an empty watchlist stays empty)",
+                path.display()
+            );
+        }
+        if changed && let Err(e) = cfg.save(path) {
+            eprintln!("error: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+        if opts.list_ignored {
+            if cfg.ignored.is_empty() {
+                println!("No ignored tickers in {}", path.display());
+            } else {
+                for t in &cfg.ignored {
+                    println!("{t}");
+                }
+            }
+        }
+        return Some(ExitCode::SUCCESS);
+    }
     if opts.cache_stats && !opts.live_check && opts.holdings.is_none() {
         if opts.no_cache {
             println!("Cache disabled (--no-cache)");
@@ -856,8 +945,7 @@ fn main() -> ExitCode {
     }
 
     if opts.list || !io::stdout().is_terminal() {
-        let mut app = App::new();
-        app.set_assets(rt.config.build_assets());
+        let mut app = configured_app(&opts, &rt);
         if let Some(c) = rt.open_cache(opts.no_cache) {
             app.hydrate_from_cache(&c);
         }

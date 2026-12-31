@@ -58,10 +58,10 @@ fn default_screen_shows_header_filters_table_and_footer() {
     }
     assert!(t.contains("ETF Look-Through · XLE"));
     assert!(t.contains("SEC N-PORT Filing Date: 2026-11-27"));
-    assert!(t.contains("[←/→] Inspect"));
-    assert!(t.contains("[r] Refresh"));
+    assert!(t.contains("[←/→]") && t.contains("Inspect"));
+    assert!(t.contains("[r]") && t.contains("Refresh"));
     assert!(t.contains("[STREAM: OFFLINE"));
-    assert!(t.contains("[j/k] Asset"));
+    assert!(t.contains("[j/k]"));
 }
 
 #[test]
@@ -271,4 +271,122 @@ fn live_treasury_rows_show_live_badge_and_status() {
     assert!(row.contains("LIVE"), "{row}");
     let xle = t.lines().find(|l| l.contains("│XLE")).unwrap();
     assert!(xle.contains("EX"), "{xle}");
+}
+
+fn tickers_in_order(t: &str, tickers: &[&'static str]) -> Vec<&'static str> {
+    let mut found: Vec<(usize, &'static str)> = tickers
+        .iter()
+        .filter_map(|tk| {
+            t.lines()
+                .position(|l| {
+                    l.starts_with(&format!("│{tk} ")) || l.starts_with(&format!("│{tk}│"))
+                })
+                .map(|i| (i, *tk))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, t)| t).collect()
+}
+
+const ALL: [&str; 13] = [
+    "XLE", "XOM", "CVX", "USO", "GLD", "EWZ", "ILF", "EWW", "INDA", "INDY", "SHY", "TLT", "US10Y",
+];
+
+#[test]
+fn footer_lists_customization_keys_at_120_columns() {
+    let t = text(&App::new());
+    let footer = t.lines().last().unwrap();
+    for key in ["[a]", "[x]", "[H]", "[s/S]", "[L]", "[r]Refresh", "[q]Quit"] {
+        assert!(footer.contains(key), "footer missing {key}: {footer}");
+    }
+}
+
+#[test]
+fn a_prompt_adds_ticker_and_shows_confirmation() {
+    let mut app = App::new();
+    app.handle_key(Key::Char('a'));
+    for c in "NVDA,Tech".chars() {
+        app.handle_key(Key::Char(c));
+    }
+    let t = text(&app);
+    assert!(
+        t.contains("Add ticker (e.g. NVDA or NVDA,Tech): NVDA,Tech"),
+        "{t}"
+    );
+    app.handle_key(Key::Enter);
+    let t = text(&app);
+    assert!(t.contains("│NVDA"), "{t}");
+    assert!(
+        t.contains("Added NVDA · Cash App: Buyable (verified)"),
+        "{t}"
+    );
+    assert!(t.contains("Watchlist · 14 of 14 assets"), "{t}");
+}
+
+#[test]
+fn x_hides_selected_and_h_reveals_hidden_rows_with_marker() {
+    let mut app = App::new();
+    press(&mut app, &[Key::Char('j'), Key::Char('j'), Key::Char('j')]);
+    app.handle_key(Key::Char('x'));
+    let t = text(&app);
+    assert!(!t.contains("│USO"), "{t}");
+    assert!(t.contains("Hidden USO (press H to view ignored)"), "{t}");
+    assert!(t.contains("1 hidden"), "{t}");
+    app.handle_key(Key::Char('H'));
+    let t = text(&app);
+    let row = t.lines().find(|l| l.starts_with("│USO")).expect(&t);
+    assert!(row.contains("[HIDDEN]"), "{row}");
+}
+
+#[test]
+fn s_sorts_by_ticker_and_shows_indicator() {
+    let mut app = App::new();
+    app.handle_key(Key::Char('s'));
+    let t = text(&app);
+    assert!(t.contains("sort: Ticker ↑"), "{t}");
+    let mut sorted = ALL.to_vec();
+    sorted.sort();
+    assert_eq!(tickers_in_order(&t, &ALL), sorted);
+    app.handle_key(Key::Char('S'));
+    let t = text(&app);
+    assert!(t.contains("sort: Ticker ↓"), "{t}");
+    sorted.reverse();
+    assert_eq!(tickers_in_order(&t, &ALL), sorted);
+}
+
+#[test]
+fn shift_l_hides_lookthrough_pane_for_full_width_chart() {
+    let mut app = App::new();
+    let before = text(&app);
+    assert!(before.contains("ETF Look-Through · XLE"));
+    let chart_right = |t: &str| {
+        let line = t.lines().rfind(|l| l.starts_with("╰")).unwrap();
+        let chars: Vec<char> = line.chars().collect();
+        // The chart is the left pane, so its right border is the first ╯.
+        chars.iter().position(|c| *c == '╯').unwrap()
+    };
+    let narrow = chart_right(&before);
+    app.handle_key(Key::Char('L'));
+    let after = text(&app);
+    assert!(!after.contains("ETF Look-Through"), "{after}");
+    assert!(!after.contains("Details ·"), "{after}");
+    let wide = chart_right(&after);
+    assert!(
+        wide > narrow + 30,
+        "chart should widen: {narrow} -> {wide}\n{after}"
+    );
+    assert!(after.contains("chart uses full width"), "{after}");
+}
+
+#[test]
+fn empty_custom_watchlist_prompts_to_add() {
+    let mut cfg = tulip_trader::config::Config::default();
+    cfg.set_custom_only();
+    let mut app = App::new();
+    app.attach_config(cfg, None);
+    let t = text(&app);
+    assert!(
+        t.contains("Watchlist is empty. Press [a] to add a ticker."),
+        "{t}"
+    );
 }
